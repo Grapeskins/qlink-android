@@ -5,8 +5,11 @@ import android.content.Context;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
 
@@ -50,12 +53,24 @@ public final class HotUpdateManager {
     public JSONObject checkAndUpdate(String baseUrl, String token, String certSha256) {
         JSONObject out = new JSONObject();
         try {
-            String cleanBase = baseUrl.replaceAll("/+$", "");
-            OkHttpClient client = PinnedHttpClientFactory.createPinnedClient(certSha256);
+            if (baseUrl == null || baseUrl.trim().isEmpty()) {
+                out.put("ok", false);
+                out.put("error", "未配置网关地址");
+                return out;
+            }
+            if (token == null || token.trim().isEmpty()) {
+                out.put("ok", false);
+                out.put("error", "未配置安全令牌");
+                return out;
+            }
+            String cleanBase = baseUrl.trim().replaceAll("/+$", "");
+            OkHttpClient client = cleanBase.startsWith("https://")
+                    ? PinnedHttpClientFactory.createPinnedClient(certSha256)
+                    : PinnedHttpClientFactory.getPublicClient();
 
             Request manifestReq = new Request.Builder()
                     .url(cleanBase + "/mobile-bundle/manifest")
-                    .header("x-qlink-mobile-token", token)
+                    .header("x-qlink-mobile-token", token.trim())
                     .get()
                     .build();
 
@@ -93,22 +108,23 @@ public final class HotUpdateManager {
 
             for (int i = 0; i < files.length(); i++) {
                 JSONObject item = files.getJSONObject(i);
-                String name = item.getString("name");
+                // PC 端 /mobile-bundle/manifest 返回 { path, size, sha256 }，同时兼容 name 字段
+                String relPath = item.optString("path", item.optString("name", "")).trim();
                 String expectedSha = item.optString("sha256", "").toLowerCase(Locale.US);
-                if (name.contains("..") || name.startsWith("/") || name.startsWith("\\")) {
-                    throw new SecurityException("非法更新文件路径: " + name);
+                if (relPath.isEmpty() || relPath.contains("..") || relPath.startsWith("/") || relPath.startsWith("\\")) {
+                    throw new SecurityException("非法更新文件路径: " + relPath);
                 }
 
                 Request fileReq = new Request.Builder()
-                        .url(cleanBase + "/mobile-bundle/file/" + name)
-                        .header("x-qlink-mobile-token", token)
+                        .url(cleanBase + "/mobile-bundle/file/" + relPath)
+                        .header("x-qlink-mobile-token", token.trim())
                         .get()
                         .build();
 
                 byte[] bytes;
                 try (Response fResp = client.newCall(fileReq).execute()) {
                     if (!fResp.isSuccessful() || fResp.body() == null) {
-                        throw new IllegalStateException("下载文件失败: " + name);
+                        throw new IllegalStateException("下载文件失败: " + relPath);
                     }
                     bytes = fResp.body().bytes();
                 }
@@ -116,11 +132,11 @@ public final class HotUpdateManager {
                 if (!expectedSha.isEmpty()) {
                     String actual = sha256Hex(bytes);
                     if (!expectedSha.equals(actual)) {
-                        throw new SecurityException("文件校验失败: " + name);
+                        throw new SecurityException("文件校验失败: " + relPath);
                     }
                 }
 
-                File dst = new File(stagingDir, name);
+                File dst = new File(stagingDir, relPath);
                 File parent = dst.getParentFile();
                 if (parent != null && !parent.exists()) {
                     //noinspection ResultOfMethodCallIgnored
@@ -155,10 +171,15 @@ public final class HotUpdateManager {
     }
 
     private String readLocalVersion() {
-        try {
-            if (!versionFile.isFile()) return "";
-            byte[] b = java.nio.file.Files.readAllBytes(versionFile.toPath());
-            return new String(b, java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (!versionFile.isFile()) return "";
+        try (FileInputStream fis = new FileInputStream(versionFile);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8).trim();
         } catch (Exception e) {
             return "";
         }
@@ -166,7 +187,7 @@ public final class HotUpdateManager {
 
     private void writeLocalVersion(String v) throws Exception {
         try (FileOutputStream fos = new FileOutputStream(versionFile)) {
-            fos.write(v.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            fos.write((v == null ? "" : v).getBytes(StandardCharsets.UTF_8));
         }
     }
 

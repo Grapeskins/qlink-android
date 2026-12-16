@@ -1,12 +1,83 @@
 (function () {
   const STORAGE_TOKEN_KEY = 'qlink_mobile_token'
+  const STORAGE_CONFIG_KEY = 'qlink_mobile_config'
   const STORAGE_SNAP_KEY = 'qlink_mobile_cached_snapshot'
 
   let mobileToken = ''
+  let nativeConfig = {
+    baseUrl: '',
+    lanUrl: '',
+    token: '',
+    certSha256: '',
+    hostName: '',
+  }
+  let activeBaseUrl = ''
   let lastSnapshot = null
   let allDevices = []
   let bootTrackerTimer = null
   let bootTrackState = null
+  let hotUpdateChecked = false
+
+  // --- Native Android Bridge (window.QLinkBridge) ---
+  function isNativeApp() {
+    try {
+      return Boolean(window.QLinkBridge && typeof window.QLinkBridge.isNativeApp === 'function' && window.QLinkBridge.isNativeApp())
+    } catch {
+      return false
+    }
+  }
+
+  let cbSeq = 1
+  const pendingNativeCbs = new Map()
+
+  window.__qlinkNativeCb = function (cbId, jsonStr) {
+    const entry = pendingNativeCbs.get(cbId)
+    if (!entry) return
+    pendingNativeCbs.delete(cbId)
+    clearTimeout(entry.timer)
+    try {
+      entry.resolve(JSON.parse(jsonStr || '{}'))
+    } catch {
+      entry.resolve({ ok: false, error: '原生桥接返回格式异常' })
+    }
+  }
+
+  window.__qlinkUploadProgress = function (jsonStr) {
+    try {
+      const ev = JSON.parse(jsonStr || '{}')
+      const wrap = document.getElementById('m-upload-progress-wrap')
+      const txt = document.getElementById('m-upload-progress-text')
+      const fill = document.getElementById('m-upload-progress-fill')
+      if (!wrap || !txt || !fill) return
+      wrap.style.display = 'block'
+      const pct = Math.max(0, Math.min(100, Number(ev.pct || 0)))
+      fill.style.width = `${pct}%`
+      const idx = Number(ev.index || 0) + 1
+      const total = Number(ev.total || 1)
+      txt.textContent = `正在上传 (${idx}/${total}) ${ev.fileName || ''} (${pct}%)`
+    } catch {}
+  }
+
+  function callNative(methodName, args = [], timeoutMs = 45000) {
+    return new Promise((resolve, reject) => {
+      if (!window.QLinkBridge || typeof window.QLinkBridge[methodName] !== 'function') {
+        return reject(new Error(`原生接口不可用: ${methodName}`))
+      }
+      const cbId = `qcb_${Date.now()}_${cbSeq++}`
+      const timer = setTimeout(() => {
+        pendingNativeCbs.delete(cbId)
+        reject(new Error(`原生调用超时: ${methodName}`))
+      }, timeoutMs)
+      pendingNativeCbs.set(cbId, { resolve, reject, timer })
+      try {
+        window.QLinkBridge[methodName](cbId, ...args)
+      } catch (err) {
+        pendingNativeCbs.delete(cbId)
+        clearTimeout(timer)
+        reject(err)
+      }
+    })
+  }
 
   function escapeHtml(str) {
     return String(str ?? '')
@@ -33,7 +104,74 @@
     showToast._t = setTimeout(() => el.classList.remove('show'), ms)
   }
 
+  function persistConfig() {
+    const payload = {
+      baseUrl: nativeConfig.baseUrl || '',
+      lanUrl: nativeConfig.lanUrl || '',
+      token: mobileToken || nativeConfig.token || '',
+      certSha256: nativeConfig.certSha256 || '',
+      hostName: nativeConfig.hostName || '',
+    }
+    nativeConfig = payload
+    try { localStorage.setItem(STORAGE_TOKEN_KEY, payload.token) } catch {}
+    try { localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(payload)) } catch {}
+    try {
+      if (window.QLinkBridge && typeof window.QLinkBridge.saveConfigJson === 'function') {
+        window.QLinkBridge.saveConfigJson(JSON.stringify(payload))
+      }
+    } catch {}
+  }
+
+  function parsePairingInput(raw) {
+    const text = String(raw || '').trim()
+    if (!text) return null
+
+    // 1. qlink://pair?h=...&lan=...&p=...&t=...&fp=...&n=...
+    if (/^qlink:\/\/pair/i.test(text)) {
+      try {
+        const u = new URL(text.replace(/^qlink:\/\//i, 'https://'))
+        const h = (u.searchParams.get('h') || '').trim()
+        const lan = (u.searchParams.get('lan') || '').trim()
+        const p = (u.searchParams.get('p') || '47996').trim()
+        const t = (u.searchParams.get('t') || '').trim()
+        const fp = (u.searchParams.get('fp') || '').replace(/:/g, '').trim().toLowerCase()
+        const n = (u.searchParams.get('n') || '').trim()
+        if (!t) return null
+        const baseUrl = h ? `https://${h}:${p}` : (lan ? `https://${lan}:${p}` : '')
+        const lanUrl = lan ? `https://${lan}:${p}` : ''
+        return { baseUrl, lanUrl, token: t, certSha256: fp, hostName: n }
+      } catch {
+        return null
+      }
+    }
+
+    // 2. https://host:port/?token=...
+    if (/^https?:\/\//i.test(text)) {
+      try {
+        const u = new URL(text)
+        const t = (u.searchParams.get('token') || '').trim()
+        const baseUrl = `${u.protocol}//${u.host}`
+        if (!t) return null
+        return { baseUrl, lanUrl: '', token: t, certSha256: nativeConfig.certSha256 || '', hostName: u.hostname }
+      } catch {
+        return null
+      }
+    }
+
+    // 3. Raw token string
+    return {
+      baseUrl: nativeConfig.baseUrl || '',
+      lanUrl: nativeConfig.lanUrl || '',
+      token: text,
+      certSha256: nativeConfig.certSha256 || '',
+      hostName: nativeConfig.hostName || '',
+    }
+  }
+
   function getApiBase() {
+    if (isNativeApp()) {
+      return (activeBaseUrl || nativeConfig.baseUrl || nativeConfig.lanUrl || '').replace(/\/+$/, '')
+    }
     if (window.QLinkBridge && typeof window.QLinkBridge.getGatewayBase === 'function') {
       const base = window.QLinkBridge.getGatewayBase()
       if (base) return base.replace(/\/+$/, '')
@@ -41,13 +179,50 @@
     return ''
   }
 
-  function initToken() {
+  function initConfigAndToken() {
+    // 1. Native Android SharedPreferences config
+    if (window.QLinkBridge && typeof window.QLinkBridge.loadConfigJson === 'function') {
+      try {
+        const raw = window.QLinkBridge.loadConfigJson()
+        const parsed = JSON.parse(raw || '{}')
+        if (parsed && typeof parsed === 'object') {
+          nativeConfig = {
+            baseUrl: String(parsed.baseUrl || '').replace(/\/+$/, ''),
+            lanUrl: String(parsed.lanUrl || '').replace(/\/+$/, ''),
+            token: String(parsed.token || '').trim(),
+            certSha256: String(parsed.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
+            hostName: String(parsed.hostName || '').trim(),
+          }
+          if (nativeConfig.token) mobileToken = nativeConfig.token
+          activeBaseUrl = nativeConfig.baseUrl || nativeConfig.lanUrl || ''
+        }
+      } catch {}
+    }
+
+    // 2. Fallback to localStorage config
+    if (!mobileToken || (isNativeApp() && !nativeConfig.baseUrl)) {
+      try {
+        const savedCfg = JSON.parse(localStorage.getItem(STORAGE_CONFIG_KEY) || '{}')
+        if (savedCfg && typeof savedCfg === 'object') {
+          nativeConfig = {
+            baseUrl: nativeConfig.baseUrl || String(savedCfg.baseUrl || '').replace(/\/+$/, ''),
+            lanUrl: nativeConfig.lanUrl || String(savedCfg.lanUrl || '').replace(/\/+$/, ''),
+            token: nativeConfig.token || String(savedCfg.token || '').trim(),
+            certSha256: nativeConfig.certSha256 || String(savedCfg.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
+            hostName: nativeConfig.hostName || String(savedCfg.hostName || '').trim(),
+          }
+          if (!mobileToken && nativeConfig.token) mobileToken = nativeConfig.token
+          if (!activeBaseUrl) activeBaseUrl = nativeConfig.baseUrl || nativeConfig.lanUrl || ''
+        }
+      } catch {}
+    }
+
+    // 3. Browser URL ?token= parameter
     const params = new URLSearchParams(window.location.search)
     const urlToken = params.get('token')
     if (urlToken) {
       mobileToken = urlToken.trim()
       try { localStorage.setItem(STORAGE_TOKEN_KEY, mobileToken) } catch {}
-      // Strip token from address bar for safety
       try {
         params.delete('token')
         const cleanUrl = window.location.pathname + (params.toString() ? `?${params.toString()}` : '')
@@ -55,19 +230,57 @@
       } catch {}
       return
     }
-    if (window.QLinkBridge && typeof window.QLinkBridge.getToken === 'function') {
+
+    if (!mobileToken && window.QLinkBridge && typeof window.QLinkBridge.getToken === 'function') {
       const bridgeToken = window.QLinkBridge.getToken()
       if (bridgeToken) {
         mobileToken = String(bridgeToken).trim()
         return
       }
     }
-    try {
-      mobileToken = localStorage.getItem(STORAGE_TOKEN_KEY) || ''
-    } catch {}
+
+    if (!mobileToken) {
+      try {
+        mobileToken = localStorage.getItem(STORAGE_TOKEN_KEY) || ''
+      } catch {}
+    }
+  }
+
+  async function nativeRequestWithFailover(path, method, headers, bodyStr) {
+    const candidates = []
+    if (activeBaseUrl) candidates.push(activeBaseUrl)
+    if (nativeConfig.baseUrl && !candidates.includes(nativeConfig.baseUrl)) candidates.push(nativeConfig.baseUrl)
+    if (nativeConfig.lanUrl && !candidates.includes(nativeConfig.lanUrl)) candidates.push(nativeConfig.lanUrl)
+
+    if (!candidates.length) {
+      throw new Error('未配置电脑网关地址，请先扫码绑定')
+    }
+
+    let lastErr = null
+    for (const base of candidates) {
+      const url = `${base.replace(/\/+$/, '')}${path}`
+      const res = await callNative('apiRequest', [
+        method,
+        url,
+        JSON.stringify(headers),
+        bodyStr,
+        nativeConfig.certSha256 || '',
+      ])
+      if (res && Number(res.status) > 0) {
+        activeBaseUrl = base.replace(/\/+$/, '')
+        let parsed = { ok: Boolean(res.ok), error: res.error || `HTTP ${res.status}` }
+        if (res.body) {
+          try { parsed = JSON.parse(res.body) } catch {}
+        }
+        return { status: Number(res.status), data: parsed }
+      }
+      lastErr = new Error(res?.error || '网关暂不可达')
+    }
+    throw lastErr || new Error('网关暂不可达')
   }
 
   async function apiFetch(path, opts = {}) {
+    const method = (opts.method || 'GET').toUpperCase()
     const headers = {
       ...(opts.headers || {}),
       'x-qlink-mobile-token': mobileToken,
@@ -75,10 +288,16 @@
     if (opts.json !== undefined) {
       headers['Content-Type'] = 'application/json'
     }
+    const bodyStr = opts.json !== undefined ? JSON.stringify(opts.json) : (opts.body || '')
+
+    if (isNativeApp()) {
+      return nativeRequestWithFailover(path, method, headers, typeof bodyStr === 'string' ? bodyStr : '')
+    }
+
     const res = await fetch(`${getApiBase()}${path}`, {
-      method: opts.method || 'GET',
+      method,
       headers,
-      body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
+      body: method === 'GET' || method === 'HEAD' ? undefined : bodyStr,
     })
     const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }))
     return { status: res.status, data }
@@ -117,7 +336,7 @@
   function renderDevices(offlineMode = false) {
     const listEl = document.getElementById('m-device-list')
     if (!allDevices.length) {
-      listEl.innerHTML = `<div class="m-empty">暂无设备，请先在 PC 端加入房间或扫码绑定。</div>`
+      listEl.innerHTML = `<div class="m-empty">暂无设备，请先在 PC 端加入房间或点击右上角扫码绑定。</div>`
       return
     }
     listEl.innerHTML = allDevices.map((dev) => {
@@ -260,19 +479,40 @@
     const dev = allDevices.find((d) => d.id === deviceId)
     if (!dev) return
     const targetHost = dev.publicHost || dev.lanIps?.[0] || dev.virtualIp || ''
+    const payload = JSON.stringify({
+      deviceId: dev.id,
+      name: dev.name,
+      host: targetHost,
+      lanIps: dev.lanIps || [],
+      virtualIp: dev.virtualIp || '',
+      publicHost: dev.publicHost || '',
+    })
     if (window.QLinkBridge && typeof window.QLinkBridge.launchStream === 'function') {
-      window.QLinkBridge.launchStream(JSON.stringify({
-        deviceId: dev.id,
-        name: dev.name,
-        host: targetHost,
-        lanIps: dev.lanIps || [],
-        virtualIp: dev.virtualIp || '',
-        publicHost: dev.publicHost || '',
-      }))
-      showToast(`正在拉起 ${dev.name} 120FPS 串流...`)
+      window.QLinkBridge.launchStream(payload)
+      showToast(`正在拉起 ${dev.name} 120FPS 串流引擎...`)
+      return
+    }
+    if (window.QLinkBridge && typeof window.QLinkBridge.openNativeStream === 'function') {
+      window.QLinkBridge.openNativeStream(targetHost || dev.name)
+      showToast(`正在拉起 ${dev.name} 120FPS 串流引擎...`)
       return
     }
     showToast(`请在 Android QLink 一体化 App 中一键串流，或使用 Artemis 连接 ${targetHost || dev.name}`, 4500)
+  }
+
+  async function runNativeOfflineWake(dev, prefixMsg) {
+    try {
+      const res = await callNative('sendOfflineWake', [JSON.stringify(dev)], 20000)
+      if (res && res.ok) {
+        const msg = res.message || prefixMsg || '已通过手机端离线通道发送唤醒指令'
+        startBootTracking(dev, msg)
+        showToast(msg)
+      } else {
+        showToast(res?.error || '手机端离线唤醒失败', 4500)
+      }
+    } catch (err) {
+      showToast(err?.message || '手机端离线唤醒失败', 4500)
+    }
   }
 
   async function triggerRemoteBoot(deviceId) {
@@ -283,9 +523,8 @@
       return
     }
     // If offline (no gateway reachable) and native Android bridge exists, use native offline wake!
-    if (!lastSnapshot && window.QLinkBridge && typeof window.QLinkBridge.sendOfflineWake === 'function') {
-      window.QLinkBridge.sendOfflineWake(JSON.stringify(dev))
-      startBootTracking(dev, '已通过手机端离线通道发送唤醒指令')
+    if (!lastSnapshot && isNativeApp()) {
+      await runNativeOfflineWake(dev, '已通过手机端离线通道发送唤醒指令')
       return
     }
     try {
@@ -300,9 +539,8 @@
         showToast(data.error || '发送开机指令失败', 4500)
       }
     } catch {
-      if (window.QLinkBridge && typeof window.QLinkBridge.sendOfflineWake === 'function') {
-        window.QLinkBridge.sendOfflineWake(JSON.stringify(dev))
-        startBootTracking(dev, '网关暂不可达，已自动改走手机端离线唤醒通道')
+      if (isNativeApp()) {
+        await runNativeOfflineWake(dev, '网关暂不可达，已自动改走手机端离线唤醒通道')
       } else {
         showToast('网关暂不可达，请检查网络或使用 Android App 离线唤醒', 4500)
       }
@@ -426,18 +664,61 @@
     }
   }
 
-  // Event delegation for device cards & boot tracker CTA
-  document.addEventListener('click', (e) => {
+  // Event delegation for device cards, boot tracker CTA, and native downloads
+  document.addEventListener('click', async (e) => {
     const streamBtn = e.target.closest('[data-m-stream]')
     if (streamBtn) return launchStreamForDevice(streamBtn.dataset.mStream)
     const bootBtn = e.target.closest('[data-m-boot]')
     if (bootBtn) return triggerRemoteBoot(bootBtn.dataset.mBoot)
     const sheetBtn = e.target.closest('[data-m-power-sheet]')
     if (sheetBtn) return openPowerSheet(sheetBtn.dataset.mPowerSheet)
+
+    const dlBtn = e.target.closest('[data-m-native-dl]')
+    if (dlBtn && isNativeApp() && typeof window.QLinkBridge.downloadFile === 'function') {
+      e.preventDefault()
+      const url = dlBtn.dataset.mNativeDl
+      const fileName = dlBtn.dataset.mFileName || 'qlink-file.bin'
+      showToast(`正在下载 ${fileName}...`, 2500)
+      try {
+        const res = await callNative('downloadFile', [url, fileName, mobileToken, nativeConfig.certSha256 || ''], 300000)
+        if (res && res.ok) {
+          showToast(`已下载到手机：${res.savedPath || fileName}`, 4500)
+        } else {
+          showToast(res?.error || '下载失败', 4500)
+        }
+      } catch (err) {
+        showToast(err?.message || '下载失败', 4500)
+      }
+    }
   })
 
   // --- Files: Upload & PC-to-Phone Download ---
-  document.getElementById('btn-m-pick-upload').addEventListener('click', () => {
+  document.getElementById('btn-m-pick-upload').addEventListener('click', async () => {
+    if (isNativeApp() && typeof window.QLinkBridge.pickAndUploadFiles === 'function') {
+      const base = getApiBase()
+      if (!base || !mobileToken) {
+        return showToast('请先扫码绑定电脑网关')
+      }
+      const deviceId = document.getElementById('m-file-device').value || 'local'
+      const wrap = document.getElementById('m-upload-progress-wrap')
+      try {
+        const res = await callNative('pickAndUploadFiles', [base, mobileToken, nativeConfig.certSha256 || '', deviceId], 600000)
+        wrap.style.display = 'none'
+        if (res?.canceled) return
+        if (res && res.ok) {
+          showToast(res.okCount === res.total
+            ? `已成功发送 ${res.okCount} 个文件到电脑`
+            : `成功 ${res.okCount}/${res.total} 个文件`)
+          refreshPcFileList()
+        } else {
+          showToast(res?.error || '文件上传失败', 4500)
+        }
+      } catch (err) {
+        wrap.style.display = 'none'
+        showToast(err?.message || '文件上传失败', 4500)
+      }
+      return
+    }
     document.getElementById('m-file-input').click()
   })
 
@@ -469,10 +750,7 @@
             txt.textContent = `正在上传 ${file.name} (${pct}%)`
           }
         }
-        xhr.onload = () => {
-          if (xhr.status === 200) resolve(true)
-          else resolve(false)
-        }
+        xhr.onload = () => resolve(xhr.status === 200)
         xhr.onerror = () => resolve(false)
         xhr.send(file)
       })
@@ -499,15 +777,19 @@
         listEl.innerHTML = `<div class="m-empty-sm">电脑接收目录暂无文件（可将文件放入电脑 Downloads\\QLink-Received 后刷新）</div>`
         return
       }
+      const nativeMode = isNativeApp()
       listEl.innerHTML = files.map((f) => {
         const dlUrl = `${getApiBase()}/api/files/download?deviceId=${encodeURIComponent(deviceId)}&name=${encodeURIComponent(f.name)}&token=${encodeURIComponent(mobileToken)}`
+        const dlBtnHtml = nativeMode
+          ? `<button class="m-chip-btn" data-m-native-dl="${escapeHtml(dlUrl)}" data-m-file-name="${escapeHtml(f.name)}" style="flex-shrink:0;">↓ 下载</button>`
+          : `<a class="m-chip-btn" href="${dlUrl}" download="${escapeHtml(f.name)}" style="text-decoration:none; flex-shrink:0;">↓ 下载</a>`
         return `
           <div class="m-file-item">
             <div class="m-file-meta">
               <div class="m-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
               <div class="m-file-sub">${formatBytes(f.size)} · ${escapeHtml(f.modifiedAt || '')}</div>
             </div>
-            <a class="m-chip-btn" href="${dlUrl}" download="${escapeHtml(f.name)}" style="text-decoration:none; flex-shrink:0;">↓ 下载</a>
+            ${dlBtnHtml}
           </div>
         `
       }).join('')
@@ -561,9 +843,26 @@
     }
   })
 
+  document.getElementById('btn-m-clip-paste-phone')?.addEventListener('click', async () => {
+    let text = ''
+    if (isNativeApp() && typeof window.QLinkBridge.readClipboard === 'function') {
+      try { text = window.QLinkBridge.readClipboard() || '' } catch {}
+    } else if (navigator.clipboard?.readText) {
+      try { text = await navigator.clipboard.readText() } catch {}
+    }
+    if (!text) return showToast('手机剪贴板为空或未授权读取')
+    document.getElementById('m-clip-text').value = text
+    showToast('已粘贴手机剪贴板内容')
+  })
+
   document.getElementById('btn-m-clip-copy').addEventListener('click', async () => {
     const text = document.getElementById('m-clip-text').value
     if (!text) return showToast('没有可复制的内容')
+    if (isNativeApp() && typeof window.QLinkBridge.writeClipboard === 'function') {
+      if (window.QLinkBridge.writeClipboard(text)) {
+        return showToast('已复制到手机剪贴板')
+      }
+    }
     try {
       await navigator.clipboard.writeText(text)
       showToast('已复制到手机剪贴板')
@@ -579,13 +878,57 @@
     document.getElementById('m-clip-img-wrap').style.display = 'none'
   })
 
+  // --- QR Code Pairing ---
+  async function startNativeQrScan() {
+    if (!isNativeApp() || typeof window.QLinkBridge.scanQrCode !== 'function') {
+      return showToast('请在 Android QLink App 中使用扫码绑定')
+    }
+    try {
+      const res = await callNative('scanQrCode', [], 120000)
+      if (!res || !res.ok) {
+        if (!res?.canceled) showToast(res?.error || '扫码失败')
+        return
+      }
+      const parsed = parsePairingInput(res.text)
+      if (!parsed || !parsed.token || (!parsed.baseUrl && !parsed.lanUrl)) {
+        return showToast('二维码格式无效，请扫描电脑端 QLink 设置页的绑定二维码', 4500)
+      }
+      nativeConfig = parsed
+      mobileToken = parsed.token
+      activeBaseUrl = parsed.baseUrl || parsed.lanUrl || ''
+      persistConfig()
+      hotUpdateChecked = false
+      showToast(`已绑定电脑：${parsed.hostName || activeBaseUrl}`)
+      await refreshSnapshot()
+    } catch (err) {
+      showToast(err?.message || '扫码失败')
+    }
+  }
+
+  document.getElementById('btn-m-scan-qr')?.addEventListener('click', startNativeQrScan)
+  document.getElementById('btn-m-scan-top')?.addEventListener('click', startNativeQrScan)
+
+  // --- Silent Hot Update Check (Native APK only) ---
+  async function checkNativeHotUpdateOnce() {
+    if (hotUpdateChecked || !isNativeApp() || typeof window.QLinkBridge.checkHotUpdate !== 'function') return
+    const base = getApiBase()
+    if (!base || !mobileToken) return
+    hotUpdateChecked = true
+    try {
+      const res = await callNative('checkHotUpdate', [base, mobileToken, nativeConfig.certSha256 || ''], 60000)
+      if (res && res.ok && res.updated) {
+        showToast(`控制台已热更新至 v${res.version || '最新'}，正在刷新...`, 3500)
+      }
+    } catch {}
+  }
+
   // --- Snapshot & Auth ---
   async function refreshSnapshot(silent = false) {
     const statusEl = document.getElementById('m-gateway-status')
     const authPanel = document.getElementById('m-auth-panel')
 
-    if (!mobileToken) {
-      statusEl.textContent = '未绑定安全令牌'
+    if (!mobileToken || (isNativeApp() && !getApiBase())) {
+      statusEl.textContent = isNativeApp() ? '请扫码绑定电脑端 QLink' : '未绑定安全令牌'
       authPanel.style.display = 'block'
       return
     }
@@ -612,6 +955,7 @@
       statusEl.textContent = `TLS 加密已连接 · v${data.appVersion || '3.4.0'}`
       hydrateDeviceSelectors()
       renderDevices(false)
+      checkNativeHotUpdateOnce()
     } catch {
       lastSnapshot = null
       statusEl.textContent = '网关离线 · 已切换离线缓存模式'
@@ -633,9 +977,19 @@
 
   document.getElementById('btn-m-save-token').addEventListener('click', () => {
     const val = document.getElementById('m-token-input').value.trim()
-    if (!val) return showToast('请输入安全令牌')
-    mobileToken = val
-    try { localStorage.setItem(STORAGE_TOKEN_KEY, mobileToken) } catch {}
+    if (!val) return showToast('请粘贴配对码 (qlink://pair...) 或安全令牌')
+    const parsed = parsePairingInput(val)
+    if (!parsed || !parsed.token) {
+      return showToast('配对码格式无效，请检查后重试')
+    }
+    if (isNativeApp() && !parsed.baseUrl && !parsed.lanUrl) {
+      return showToast('手机 App 请粘贴完整配对码 (qlink://pair...) 或点击上方扫码绑定', 4500)
+    }
+    nativeConfig = parsed
+    mobileToken = parsed.token
+    activeBaseUrl = parsed.baseUrl || parsed.lanUrl || ''
+    persistConfig()
+    hotUpdateChecked = false
     refreshSnapshot()
   })
 
@@ -644,13 +998,24 @@
     showToast('已刷新状态', 1500)
   })
 
+  // Show native QR scan buttons when running inside QLink Android APK
+  if (isNativeApp()) {
+    const topScan = document.getElementById('btn-m-scan-top')
+    const cardScan = document.getElementById('btn-m-scan-qr')
+    if (topScan) topScan.style.display = 'inline-flex'
+    if (cardScan) cardScan.style.display = 'block'
+  }
+
   // Boot
-  initToken()
+  initConfigAndToken()
   refreshSnapshot()
   setInterval(() => refreshSnapshot(true), 12000)
 
   // Notify Android M2 5-second watchdog that WebView bundle loaded cleanly
   try {
+    if (window.QLinkBridge && typeof window.QLinkBridge.notifyAppReady === 'function') {
+      window.QLinkBridge.notifyAppReady()
+    }
     if (window.QLinkBridge && typeof window.QLinkBridge.notifyReady === 'function') {
       window.QLinkBridge.notifyReady()
     }

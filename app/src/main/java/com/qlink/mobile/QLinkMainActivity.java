@@ -3,14 +3,21 @@ package com.qlink.mobile;
 import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -34,21 +41,34 @@ import com.limelight.PcView;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.URLEncoder;
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okio.BufferedSink;
 
 /**
  * QLink Android 一体化主入口：
  * - 离线优先热更新 WebView（WebViewAssetLoader + 5 秒防白屏自动回滚）
- * - 原生 QLinkBridge（自签证书指纹校验、离线 WoL/巴法云开机、扫码配对、系统剪贴板、文件选择上传）
+ * - 原生 QLinkBridge（自签证书 SHA-256 指纹校验、离线 WoL/巴法云开机、扫码配对、系统剪贴板、流式文件上传/下载）
  * - 同进程直连 Artemis 120FPS 硬件解码串流引擎
  */
 public class QLinkMainActivity extends AppCompatActivity {
@@ -67,6 +87,23 @@ public class QLinkMainActivity extends AppCompatActivity {
     private boolean loadedFromHotUpdate = false;
     private String pendingScanCallbackId = null;
     private ValueCallback<Uri[]> pendingFileCallback = null;
+    private PendingNativeUpload pendingNativeUpload = null;
+
+    private static final class PendingNativeUpload {
+        final String callbackId;
+        final String baseUrl;
+        final String token;
+        final String certSha256;
+        final String deviceId;
+
+        PendingNativeUpload(String callbackId, String baseUrl, String token, String certSha256, String deviceId) {
+            this.callbackId = callbackId;
+            this.baseUrl = baseUrl;
+            this.token = token;
+            this.certSha256 = certSha256;
+            this.deviceId = deviceId;
+        }
+    }
 
     private final ActivityResultLauncher<ScanOptions> qrLauncher = registerForActivityResult(
             new ScanContract(),
@@ -91,25 +128,50 @@ public class QLinkMainActivity extends AppCompatActivity {
     private final ActivityResultLauncher<Intent> filePickerLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
+                List<Uri> picked = extractPickedUris(result.getResultCode(), result.getData());
+
+                // 优先处理原生流式上传任务（绕过 WebView 自签证书与 CORS 限制）
+                PendingNativeUpload nativeTask = pendingNativeUpload;
+                if (nativeTask != null) {
+                    pendingNativeUpload = null;
+                    if (picked.isEmpty()) {
+                        JSONObject res = new JSONObject();
+                        try {
+                            res.put("ok", false);
+                            res.put("canceled", true);
+                            res.put("okCount", 0);
+                            res.put("total", 0);
+                        } catch (Exception ignored) {}
+                        invokeJsCallback(nativeTask.callbackId, res.toString());
+                        return;
+                    }
+                    startNativeUploadBatch(nativeTask, picked);
+                    return;
+                }
+
+                // 兜底：WebView 原生 <input type="file"> 回调
                 ValueCallback<Uri[]> cb = pendingFileCallback;
                 pendingFileCallback = null;
                 if (cb == null) return;
-                Uri[] uris = null;
-                if (result.getResultCode() == RESULT_OK && result.getData() != null) {
-                    Intent data = result.getData();
-                    if (data.getClipData() != null) {
-                        ClipData clip = data.getClipData();
-                        uris = new Uri[clip.getItemCount()];
-                        for (int i = 0; i < clip.getItemCount(); i++) {
-                            uris[i] = clip.getItemAt(i).getUri();
-                        }
-                    } else if (data.getData() != null) {
-                        uris = new Uri[]{data.getData()};
-                    }
-                }
+                Uri[] uris = picked.isEmpty() ? null : picked.toArray(new Uri[0]);
                 cb.onReceiveValue(uris);
             }
     );
+
+    private List<Uri> extractPickedUris(int resultCode, @Nullable Intent data) {
+        List<Uri> out = new ArrayList<>();
+        if (resultCode != RESULT_OK || data == null) return out;
+        if (data.getClipData() != null) {
+            ClipData clip = data.getClipData();
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) out.add(u);
+            }
+        } else if (data.getData() != null) {
+            out.add(data.getData());
+        }
+        return out;
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -196,11 +258,188 @@ public class QLinkMainActivity extends AppCompatActivity {
     }
 
     private void invokeJsCallback(final String cbId, final String jsonPayload) {
+        if (cbId == null || cbId.isEmpty()) return;
         mainHandler.post(() -> {
             if (webView == null) return;
             String quoted = JSONObject.quote(jsonPayload == null ? "{}" : jsonPayload);
             String js = "window.__qlinkNativeCb && window.__qlinkNativeCb(" + JSONObject.quote(cbId) + ", " + quoted + ");";
             webView.evaluateJavascript(js, null);
+        });
+    }
+
+    private void emitUploadProgress(int index, int total, String fileName, int pct) {
+        mainHandler.post(() -> {
+            if (webView == null) return;
+            try {
+                JSONObject ev = new JSONObject();
+                ev.put("index", index);
+                ev.put("total", total);
+                ev.put("fileName", fileName);
+                ev.put("pct", pct);
+                String js = "window.__qlinkUploadProgress && window.__qlinkUploadProgress(" + JSONObject.quote(ev.toString()) + ");";
+                webView.evaluateJavascript(js, null);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void startNativeUploadBatch(PendingNativeUpload task, List<Uri> uris) {
+        executor.execute(() -> {
+            JSONObject out = new JSONObject();
+            int okCount = 0;
+            String lastError = "";
+            try {
+                String cleanBase = task.baseUrl.trim().replaceAll("/+$", "");
+                String pin = resolvePin(task.certSha256);
+                OkHttpClient client = cleanBase.startsWith("https://") && !pin.isEmpty()
+                        ? PinnedHttpClientFactory.createPinnedClient(pin)
+                        : PinnedHttpClientFactory.getPublicClient();
+
+                String devId = (task.deviceId == null || task.deviceId.trim().isEmpty()) ? "local" : task.deviceId.trim();
+                ContentResolver resolver = getContentResolver();
+
+                for (int i = 0; i < uris.size(); i++) {
+                    Uri uri = uris.get(i);
+                    String fileName = queryDisplayName(resolver, uri);
+                    long totalBytes = queryFileSize(resolver, uri);
+                    final int fileIdx = i;
+                    final int totalFiles = uris.size();
+                    emitUploadProgress(fileIdx, totalFiles, fileName, 0);
+
+                    String encodedName = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20");
+                    String encodedDev = URLEncoder.encode(devId, "UTF-8").replace("+", "%20");
+                    String encodedSender = URLEncoder.encode("QLink 手机端", "UTF-8").replace("+", "%20");
+                    String uploadUrl = cleanBase + "/api/upload?deviceId=" + encodedDev + "&name=" + encodedName;
+
+                    RequestBody streamBody = new RequestBody() {
+                        @Nullable
+                        @Override
+                        public MediaType contentType() {
+                            return MediaType.parse("application/octet-stream");
+                        }
+
+                        @Override
+                        public long contentLength() {
+                            return totalBytes >= 0 ? totalBytes : -1L;
+                        }
+
+                        @Override
+                        public void writeTo(@NonNull BufferedSink sink) throws IOException {
+                            try (InputStream is = resolver.openInputStream(uri)) {
+                                if (is == null) throw new IOException("无法读取所选文件");
+                                byte[] buf = new byte[65536];
+                                long sent = 0;
+                                int lastPct = -1;
+                                int read;
+                                while ((read = is.read(buf)) != -1) {
+                                    sink.write(buf, 0, read);
+                                    sent += read;
+                                    if (totalBytes > 0) {
+                                        int pct = (int) Math.min(100, (sent * 100L) / totalBytes);
+                                        if (pct != lastPct) {
+                                            lastPct = pct;
+                                            emitUploadProgress(fileIdx, totalFiles, fileName, pct);
+                                        }
+                                    }
+                                }
+                                emitUploadProgress(fileIdx, totalFiles, fileName, 100);
+                            }
+                        }
+                    };
+
+                    Request req = new Request.Builder()
+                            .url(uploadUrl)
+                            .header("x-qlink-mobile-token", task.token == null ? "" : task.token.trim())
+                            .header("x-file-name", encodedName)
+                            .header("x-sender", encodedSender)
+                            .post(streamBody)
+                            .build();
+
+                    try (Response resp = client.newCall(req).execute()) {
+                        if (resp.isSuccessful()) {
+                            okCount++;
+                        } else {
+                            lastError = "上传 " + fileName + " 失败 (HTTP " + resp.code() + ")";
+                        }
+                    } catch (Exception e) {
+                        lastError = "上传 " + fileName + " 失败: " + e.getMessage();
+                    }
+                }
+                out.put("ok", okCount > 0);
+                out.put("okCount", okCount);
+                out.put("total", uris.size());
+                if (!lastError.isEmpty()) out.put("error", lastError);
+            } catch (Exception e) {
+                try {
+                    out.put("ok", false);
+                    out.put("okCount", okCount);
+                    out.put("total", uris.size());
+                    out.put("error", e.getMessage());
+                } catch (Exception ignored) {}
+            }
+            invokeJsCallback(task.callbackId, out.toString());
+        });
+    }
+
+    private String queryDisplayName(ContentResolver resolver, Uri uri) {
+        String name = "mobile-file.bin";
+        try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String val = c.getString(idx);
+                    if (val != null && !val.trim().isEmpty()) name = val.trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        return name;
+    }
+
+    private long queryFileSize(ContentResolver resolver, Uri uri) {
+        try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx);
+            }
+        } catch (Exception ignored) {}
+        return -1L;
+    }
+
+    private String resolvePin(@Nullable String certSha256) {
+        if (certSha256 != null && !certSha256.trim().isEmpty()) {
+            return certSha256.trim();
+        }
+        return prefs().getString(KEY_CERT_SHA256, "");
+    }
+
+    private void launchArtemisStream(@Nullable String hostOrPayload) {
+        mainHandler.post(() -> {
+            String host = "";
+            String devName = "";
+            if (hostOrPayload != null && !hostOrPayload.trim().isEmpty()) {
+                String trimmed = hostOrPayload.trim();
+                if (trimmed.startsWith("{")) {
+                    try {
+                        JSONObject obj = new JSONObject(trimmed);
+                        host = obj.optString("host", "");
+                        if (host.isEmpty()) host = obj.optString("publicHost", "");
+                        if (host.isEmpty()) host = obj.optString("virtualIp", "");
+                        devName = obj.optString("name", "");
+                    } catch (Exception ignored) {
+                        host = trimmed;
+                    }
+                } else {
+                    host = trimmed;
+                }
+            }
+            Intent intent = new Intent(QLinkMainActivity.this, PcView.class);
+            if (!host.isEmpty()) {
+                intent.putExtra("qlink_target_host", host);
+            }
+            startActivity(intent);
+            if (!host.isEmpty()) {
+                String label = devName.isEmpty() ? host : (devName + " (" + host + ")");
+                Toast.makeText(QLinkMainActivity.this, "已打开串流引擎，目标主机：" + label, Toast.LENGTH_SHORT).show();
+            }
         });
     }
 
@@ -239,20 +478,46 @@ public class QLinkMainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void notifyReady() {
+            appReadySignaled = true;
+        }
+
+        @JavascriptInterface
         public String loadConfigJson() {
             return prefs().getString(KEY_CONFIG_JSON, "{}");
         }
 
         @JavascriptInterface
         public void saveConfigJson(String json) {
-            prefs().edit().putString(KEY_CONFIG_JSON, json == null ? "{}" : json).apply();
+            String safe = (json == null || json.trim().isEmpty()) ? "{}" : json;
+            prefs().edit().putString(KEY_CONFIG_JSON, safe).apply();
             try {
-                JSONObject obj = new JSONObject(json);
+                JSONObject obj = new JSONObject(safe);
                 String fp = obj.optString("certSha256", "");
                 if (!fp.isEmpty()) {
                     prefs().edit().putString(KEY_CERT_SHA256, fp).apply();
                 }
             } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
+        public String getGatewayBase() {
+            try {
+                JSONObject obj = new JSONObject(prefs().getString(KEY_CONFIG_JSON, "{}"));
+                return obj.optString("baseUrl", "");
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String getToken() {
+            try {
+                JSONObject obj = new JSONObject(prefs().getString(KEY_CONFIG_JSON, "{}"));
+                return obj.optString("token", "");
+            } catch (Exception e) {
+                return "";
+            }
         }
 
         @JavascriptInterface
@@ -269,28 +534,49 @@ public class QLinkMainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public String readClipboard() {
+            final AtomicReference<String> ref = new AtomicReference<>("");
+            final CountDownLatch latch = new CountDownLatch(1);
+            mainHandler.post(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null && cm.hasPrimaryClip()) {
+                        ClipData clip = cm.getPrimaryClip();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            CharSequence cs = clip.getItemAt(0).coerceToText(QLinkMainActivity.this);
+                            if (cs != null) ref.set(cs.toString());
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            });
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm == null || !cm.hasPrimaryClip()) return "";
-                ClipData clip = cm.getPrimaryClip();
-                if (clip == null || clip.getItemCount() == 0) return "";
-                CharSequence cs = clip.getItemAt(0).coerceToText(QLinkMainActivity.this);
-                return cs == null ? "" : cs.toString();
-            } catch (Exception e) {
-                return "";
-            }
+                latch.await(1500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+            return ref.get();
         }
 
         @JavascriptInterface
         public boolean writeClipboard(String text) {
+            final AtomicBoolean ok = new AtomicBoolean(false);
+            final CountDownLatch latch = new CountDownLatch(1);
+            mainHandler.post(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("QLink", text == null ? "" : text));
+                        ok.set(true);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    latch.countDown();
+                }
+            });
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm == null) return false;
-                cm.setPrimaryClip(ClipData.newPlainText("QLink", text == null ? "" : text));
-                return true;
-            } catch (Exception e) {
-                return false;
-            }
+                latch.await(1500, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {}
+            return ok.get();
         }
 
         @JavascriptInterface
@@ -298,9 +584,7 @@ public class QLinkMainActivity extends AppCompatActivity {
             executor.execute(() -> {
                 JSONObject out = new JSONObject();
                 try {
-                    String pin = (certSha256 != null && !certSha256.trim().isEmpty())
-                            ? certSha256.trim()
-                            : prefs().getString(KEY_CERT_SHA256, "");
+                    String pin = resolvePin(certSha256);
                     OkHttpClient client = url.startsWith("https://") && !pin.isEmpty()
                             ? PinnedHttpClientFactory.createPinnedClient(pin)
                             : PinnedHttpClientFactory.getPublicClient();
@@ -339,32 +623,123 @@ public class QLinkMainActivity extends AppCompatActivity {
         }
 
         @JavascriptInterface
+        public void pickAndUploadFiles(String callbackId, String baseUrl, String token, String certSha256, String deviceId) {
+            mainHandler.post(() -> {
+                if (baseUrl == null || baseUrl.trim().isEmpty()) {
+                    JSONObject err = new JSONObject();
+                    try {
+                        err.put("ok", false);
+                        err.put("error", "未配置网关地址，请先扫码绑定电脑");
+                    } catch (Exception ignored) {}
+                    invokeJsCallback(callbackId, err.toString());
+                    return;
+                }
+                pendingNativeUpload = new PendingNativeUpload(callbackId, baseUrl, token, certSha256, deviceId);
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    filePickerLauncher.launch(intent);
+                } catch (Exception e) {
+                    pendingNativeUpload = null;
+                    JSONObject err = new JSONObject();
+                    try {
+                        err.put("ok", false);
+                        err.put("error", "无法打开文件选择器: " + e.getMessage());
+                    } catch (Exception ignored) {}
+                    invokeJsCallback(callbackId, err.toString());
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadFile(String callbackId, String url, String fileName, String token, String certSha256) {
+            executor.execute(() -> {
+                JSONObject out = new JSONObject();
+                try {
+                    if (url == null || url.trim().isEmpty()) {
+                        throw new IllegalArgumentException("下载地址为空");
+                    }
+                    String safeName = (fileName == null || fileName.trim().isEmpty())
+                            ? "qlink-download.bin"
+                            : fileName.trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+
+                    String pin = resolvePin(certSha256);
+                    OkHttpClient client = url.startsWith("https://") && !pin.isEmpty()
+                            ? PinnedHttpClientFactory.createPinnedClient(pin)
+                            : PinnedHttpClientFactory.getPublicClient();
+
+                    Request req = new Request.Builder()
+                            .url(url.trim())
+                            .header("x-qlink-mobile-token", token == null ? "" : token.trim())
+                            .get()
+                            .build();
+
+                    long totalWritten = 0;
+                    String savedDesc;
+                    try (Response resp = client.newCall(req).execute()) {
+                        if (!resp.isSuccessful() || resp.body() == null) {
+                            throw new IOException("下载失败 (HTTP " + resp.code() + ")");
+                        }
+                        try (InputStream is = resp.body().byteStream()) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                ContentValues cv = new ContentValues();
+                                cv.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                                cv.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/QLink");
+                                ContentResolver resolver = getContentResolver();
+                                Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                                if (itemUri == null) throw new IOException("无法创建下载文件");
+                                try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                                    if (os == null) throw new IOException("无法写入下载目录");
+                                    totalWritten = copyStream(is, os);
+                                }
+                                savedDesc = "Downloads/QLink/" + safeName;
+                            } else {
+                                File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                                if (dir == null) dir = getFilesDir();
+                                File qlinkDir = new File(dir, "QLink");
+                                if (!qlinkDir.exists()) {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    qlinkDir.mkdirs();
+                                }
+                                File dst = new File(qlinkDir, safeName);
+                                try (OutputStream os = new FileOutputStream(dst)) {
+                                    totalWritten = copyStream(is, os);
+                                }
+                                savedDesc = dst.getAbsolutePath();
+                            }
+                        }
+                    }
+
+                    out.put("ok", true);
+                    out.put("fileName", safeName);
+                    out.put("bytes", totalWritten);
+                    out.put("savedPath", savedDesc);
+                } catch (Exception e) {
+                    try {
+                        out.put("ok", false);
+                        out.put("error", e.getMessage());
+                    } catch (Exception ignored) {}
+                }
+                invokeJsCallback(callbackId, out.toString());
+            });
+        }
+
+        @JavascriptInterface
         public void sendOfflineWake(String callbackId, String payloadJson) {
             executor.execute(() -> {
                 JSONObject out = new JSONObject();
                 try {
                     JSONObject p = new JSONObject(payloadJson);
-                    String mode = p.optString("mode", "wol");
-                    if ("bemfa".equals(mode)) {
-                        JSONObject body = new JSONObject();
-                        body.put("uid", p.optString("uid", ""));
-                        body.put("topic", p.optString("topic", ""));
-                        body.put("type", p.optInt("type", 1));
-                        body.put("msg", p.optString("msg", "on"));
-                        out = NativeWakeHelper.triggerWebhook("https://apis.bemfa.com/va/postJsonMsg", "POST", null, body.toString());
-                    } else if ("webhook".equals(mode)) {
-                        out = NativeWakeHelper.triggerWebhook(
-                                p.optString("url", ""),
-                                p.optString("method", "POST"),
-                                p.optString("headersJson", ""),
-                                p.optString("body", "")
-                        );
+                    if (p.has("mode")) {
+                        out = executeWakeMode(p);
+                    } else if (p.has("powerControl")) {
+                        out = executeDeviceOfflineWake(p.optJSONObject("powerControl"));
                     } else {
-                        out = NativeWakeHelper.sendWol(
-                                p.optString("mac", ""),
-                                p.optString("host", "255.255.255.255"),
-                                p.optInt("port", 9)
-                        );
+                        out.put("ok", false);
+                        out.put("error", "未提供有效的离线唤醒配置");
                     }
                 } catch (Exception e) {
                     try {
@@ -379,22 +754,152 @@ public class QLinkMainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void checkHotUpdate(String callbackId, String baseUrl, String token, String certSha256) {
             executor.execute(() -> {
-                JSONObject res = hotUpdateManager.checkAndUpdate(baseUrl, token, certSha256);
+                String pin = resolvePin(certSha256);
+                JSONObject res = hotUpdateManager.checkAndUpdate(baseUrl, token, pin);
                 invokeJsCallback(callbackId, res.toString());
                 if (res.optBoolean("updated", false)) {
-                    mainHandler.post(() -> loadInitialBundle());
+                    mainHandler.postDelayed(() -> loadInitialBundle(), 600);
                 }
             });
         }
 
         @JavascriptInterface
         public void openNativeStream(@NonNull String host) {
-            mainHandler.post(() -> {
-                // 直接唤起同进程 Artemis 原生串流大厅（内置完整 120FPS 硬件解码引擎）
-                Intent intent = new Intent(QLinkMainActivity.this, PcView.class);
-                intent.putExtra("qlink_target_host", host);
-                startActivity(intent);
-            });
+            launchArtemisStream(host);
         }
+
+        @JavascriptInterface
+        public void launchStream(@NonNull String payloadJson) {
+            launchArtemisStream(payloadJson);
+        }
+    }
+
+    private JSONObject executeWakeMode(JSONObject p) throws Exception {
+        String mode = p.optString("mode", "wol");
+        if ("bemfa".equals(mode)) {
+            JSONObject body = new JSONObject();
+            body.put("uid", p.optString("uid", ""));
+            body.put("topic", p.optString("topic", ""));
+            body.put("type", p.optInt("type", p.optInt("protocolType", 1)));
+            body.put("msg", p.optString("msg", "on"));
+            return NativeWakeHelper.triggerWebhook("https://apis.bemfa.com/va/postJsonMsg", "POST", null, body.toString());
+        } else if ("webhook".equals(mode)) {
+            return NativeWakeHelper.triggerWebhook(
+                    p.optString("url", ""),
+                    p.optString("method", "POST"),
+                    p.optString("headersJson", ""),
+                    p.optString("body", "")
+            );
+        } else {
+            return NativeWakeHelper.sendWol(
+                    p.optString("mac", ""),
+                    p.optString("host", "255.255.255.255"),
+                    p.optInt("port", 9)
+            );
+        }
+    }
+
+    private JSONObject executeDeviceOfflineWake(@Nullable JSONObject pc) throws Exception {
+        JSONObject fail = new JSONObject();
+        if (pc == null) {
+            fail.put("ok", false);
+            fail.put("error", "该设备未配置离线唤醒通道");
+            return fail;
+        }
+        String primary = pc.optString("primary", "bemfa");
+        String[] order = "wol".equals(primary)
+                ? new String[]{"wol", "bemfa", "webhook"}
+                : ("webhook".equals(primary)
+                ? new String[]{"webhook", "bemfa", "wol"}
+                : new String[]{"bemfa", "wol", "webhook"});
+
+        String lastErr = "该设备未配置可用的离线唤醒通道";
+        for (String channel : order) {
+            if ("bemfa".equals(channel)) {
+                JSONObject b = pc.optJSONObject("bemfa");
+                if (b != null && b.optBoolean("enabled", false)
+                        && !b.optString("uid", "").isEmpty()
+                        && !b.optString("topic", "").isEmpty()) {
+                    JSONObject body = new JSONObject();
+                    body.put("uid", b.optString("uid", ""));
+                    body.put("topic", b.optString("topic", ""));
+                    body.put("type", b.optInt("protocolType", 1));
+                    body.put("msg", b.optString("bootCmd", "on"));
+                    JSONObject r = NativeWakeHelper.triggerWebhook("https://apis.bemfa.com/va/postJsonMsg", "POST", null, body.toString());
+                    if (r.optBoolean("ok", false)) {
+                        r.put("message", "已通过手机直连巴法云发送开机指令");
+                        return r;
+                    }
+                    lastErr = r.optString("error", "巴法云唤醒失败");
+                }
+            } else if ("wol".equals(channel)) {
+                JSONObject w = pc.optJSONObject("wol");
+                if (w != null && w.optBoolean("enabled", false) && !w.optString("mac", "").isEmpty()) {
+                    String mac = w.optString("mac", "");
+                    String broadcast = w.optString("broadcast", "").trim();
+                    if (broadcast.isEmpty()) broadcast = w.optString("host", "").trim();
+                    if (broadcast.isEmpty()) broadcast = "255.255.255.255";
+                    int lanPort = w.optInt("lanPort", w.optInt("port", 9));
+                    String wanHost = w.optString("wanHost", "").trim();
+                    int wanPort = w.optInt("wanPort", 9009);
+
+                    JSONObject lanRes = NativeWakeHelper.sendWol(mac, broadcast, lanPort);
+                    boolean anyOk = lanRes.optBoolean("ok", false);
+                    StringBuilder msg = new StringBuilder();
+                    if (anyOk) msg.append(broadcast).append(":").append(lanPort);
+
+                    if (!wanHost.isEmpty()) {
+                        JSONObject wanRes = NativeWakeHelper.sendWol(mac, wanHost, wanPort);
+                        if (wanRes.optBoolean("ok", false)) {
+                            if (msg.length() > 0) msg.append(" & ");
+                            msg.append(wanHost).append(":").append(wanPort);
+                            anyOk = true;
+                        } else if (!anyOk) {
+                            lastErr = wanRes.optString("error", "WoL 公网唤醒失败");
+                        }
+                    }
+
+                    if (anyOk) {
+                        JSONObject okOut = new JSONObject();
+                        okOut.put("ok", true);
+                        okOut.put("message", "已发送网络唤醒包至 " + msg);
+                        return okOut;
+                    }
+                    lastErr = lanRes.optString("error", "WoL 唤醒失败");
+                }
+            } else if ("webhook".equals(channel)) {
+                JSONObject wh = pc.optJSONObject("webhook");
+                if (wh != null && wh.optBoolean("enabled", false) && !wh.optString("bootUrl", "").isEmpty()) {
+                    Object hdrs = wh.opt("headers");
+                    String headersJson = hdrs instanceof JSONObject ? hdrs.toString() : wh.optString("headers", "");
+                    JSONObject r = NativeWakeHelper.triggerWebhook(
+                            wh.optString("bootUrl", ""),
+                            wh.optString("method", "POST"),
+                            headersJson,
+                            wh.optString("body", "")
+                    );
+                    if (r.optBoolean("ok", false)) {
+                        r.put("message", "已通过手机直连 Webhook 发送开机指令");
+                        return r;
+                    }
+                    lastErr = r.optString("error", "Webhook 唤醒失败");
+                }
+            }
+        }
+        fail.put("ok", false);
+        fail.put("error", lastErr);
+        return fail;
+    }
+
+    private static long copyStream(InputStream is, OutputStream os) throws IOException {
+        byte[] buf = new byte[65536];
+        long total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            os.write(buf, 0, n);
+            total += n;
+        }
+        os.flush();
+        return total;
     }
 }
