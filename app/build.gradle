@@ -150,9 +150,11 @@ android {
             resValue "string", "app_label_root", "QLink (Root)"
             resValue "string", "app_label_game", "QLink"
 
-            signingConfig (System.getenv("KEYSTORE_PATH") != null && new File(System.getenv("KEYSTORE_PATH")).exists())
-                    ? signingConfigs.qlinkRelease
-                    : signingConfigs.debug
+            if (System.getenv("KEYSTORE_PATH") != null && new File(System.getenv("KEYSTORE_PATH")).exists()) {
+                signingConfig signingConfigs.qlinkRelease
+            } else {
+                signingConfig signingConfigs.debug
+            }
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
