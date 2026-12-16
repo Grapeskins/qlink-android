@@ -46,3 +46,9 @@
 # MPAndroidChart
 -keep class com.github.mikephil.charting.** { *; }
 -dontwarn com.github.mikephil.charting.**
+
+# QLink Mobile Bridge (prevent R8/ProGuard stripping @JavascriptInterface methods)
+-keep class com.qlink.mobile.** { *; }
+-keepclassmembers class com.qlink.mobile.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

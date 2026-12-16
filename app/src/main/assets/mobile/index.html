@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090d16" />
+  <title>QLink 手机控制台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="m-app">
+    <header class="m-header">
+      <div class="m-brand">
+        <div class="m-logo">Q</div>
+        <div>
+          <div class="m-title">QLink 移动控制台</div>
+          <div class="m-sub" id="m-gateway-status">正在连接加密网关...</div>
+        </div>
+      </div>
+      <button class="m-icon-btn" id="btn-m-refresh" title="刷新状态">↻</button>
+    </header>
+
+    <!-- Token pairing prompt (only shown in standalone browser without token) -->
+    <section class="m-card m-auth-card" id="m-auth-panel" style="display:none;">
+      <div class="m-card-title">🔐 连接到 QLink 加密网关</div>
+      <p class="m-hint">请扫描 PC 端「设置 → 手机扫码绑定」二维码，或粘贴 64 位安全令牌。</p>
+      <input id="m-token-input" class="m-input" type="password" placeholder="粘贴 QLink 移动安全令牌 (mobileToken)" />
+      <button class="m-btn m-btn-primary m-full" id="btn-m-save-token" style="margin-top:10px;">连接网关</button>
+    </section>
+
+    <main class="m-main">
+      <!-- TAB 1: DEVICES & POWER -->
+      <section class="m-tab active" id="mtab-devices">
+        <!-- Active boot progress tracker -->
+        <div class="m-boot-tracker" id="m-boot-tracker" style="display:none;">
+          <div class="m-boot-head">
+            <strong id="m-boot-title">⚡ 正在唤醒主机...</strong>
+            <button class="m-chip-btn" id="btn-m-boot-close">收起</button>
+          </div>
+          <div class="m-boot-steps" id="m-boot-steps"></div>
+          <div class="m-boot-diag" id="m-boot-diag" style="display:none;"></div>
+          <div class="m-boot-cta" id="m-boot-cta" style="display:none;"></div>
+        </div>
+
+        <div id="m-device-list" class="m-device-list">
+          <div class="m-empty">正在加载房间设备与电源状态...</div>
+        </div>
+      </section>
+
+      <!-- TAB 2: FILES (UPLOAD & DOWNLOAD) -->
+      <section class="m-tab" id="mtab-files">
+        <div class="m-card">
+          <div class="m-field-label">目标电脑</div>
+          <select id="m-file-device" class="m-select"></select>
+
+          <div class="m-upload-box" style="margin-top:14px;">
+            <input type="file" id="m-file-input" multiple style="display:none;" />
+            <button class="m-btn m-btn-primary m-full" id="btn-m-pick-upload">📤 选择文件传给电脑</button>
+            <div class="m-progress-wrap" id="m-upload-progress-wrap" style="display:none;">
+              <div class="m-progress-label" id="m-upload-progress-text">正在上传...</div>
+              <div class="m-progress-bar"><div class="m-progress-fill" id="m-upload-progress-fill"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="m-card" style="margin-top:14px;">
+          <div class="m-card-head">
+            <div class="m-card-title">📥 从电脑下载文件到手机</div>
+            <button class="m-chip-btn" id="btn-m-files-refresh">刷新列表</button>
+          </div>
+          <p class="m-hint">浏览电脑 Downloads\QLink-Received 文件夹，一键下载到手机。</p>
+          <div id="m-pc-file-list" class="m-file-list">
+            <div class="m-empty-sm">暂无可下载文件</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CLIPBOARD -->
+      <section class="m-tab" id="mtab-clipboard">
+        <div class="m-card">
+          <div class="m-field-label">目标电脑</div>
+          <select id="m-clip-device" class="m-select"></select>
+
+          <div class="m-clip-actions" style="margin-top:12px;">
+            <button class="m-btn m-btn-secondary" id="btn-m-clip-pull" style="flex:1;">↓ 读取电脑剪贴板</button>
+            <button class="m-btn m-btn-primary" id="btn-m-clip-push" style="flex:1;">↑ 发送到电脑</button>
+          </div>
+
+          <textarea id="m-clip-text" class="m-textarea" rows="7" placeholder="在这里输入或粘贴文字，一键发送到电脑剪贴板；或点上方按钮把电脑剪贴板拉到手机..."></textarea>
+
+          <div class="m-clip-tools">
+            <button class="m-chip-btn" id="btn-m-clip-copy">复制下方文字到手机</button>
+            <button class="m-chip-btn" id="btn-m-clip-clear">清空</button>
+          </div>
+
+          <div id="m-clip-img-wrap" style="display:none; margin-top:12px;">
+            <div class="m-hint">电脑剪贴板图片预览：</div>
+            <img id="m-clip-img" class="m-clip-img" alt="剪贴板图片" />
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Tab Bar -->
+    <nav class="m-tabbar">
+      <button class="m-tab-btn active" data-mtab="devices">
+        <span class="m-tab-ico">🖥</span>
+        <span>设备与开机</span>
+      </button>
+      <button class="m-tab-btn" data-mtab="files">
+        <span class="m-tab-ico">📁</span>
+        <span>文件互传</span>
+      </button>
+      <button class="m-tab-btn" data-mtab="clipboard">
+        <span class="m-tab-ico">📋</span>
+        <span>剪贴板</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Power Sheet Modal -->
+  <div class="m-sheet-backdrop" id="m-power-sheet" style="display:none;">
+    <div class="m-sheet">
+      <div class="m-sheet-head">
+        <strong id="m-sheet-title">电源管理</strong>
+        <button class="m-chip-btn" id="btn-m-sheet-close">关闭</button>
+      </div>
+      <div id="m-sheet-body"></div>
+    </div>
+  </div>
+
+  <div class="m-toast" id="m-toast"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
