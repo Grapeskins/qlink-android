@@ -2,7 +2,7 @@ name: Build QLink Mobile APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, moonlight-noir ]
   workflow_dispatch:
 
 permissions:
