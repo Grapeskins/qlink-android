@@ -1,6 +1,8 @@
 package com.qlink.mobile;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.os.Build;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -23,15 +25,43 @@ import okhttp3.Response;
  * 配合 5 秒启动看门狗：如果新版白屏/崩溃，自动清空 web_active 回滚到 APK 内置 assets/mobile/。
  */
 public final class HotUpdateManager {
+    // 每次 APK 内置前端有重要升级时递增，防止连接未升级的旧版 PC 时被旧前端热更新倒灌覆盖
+    private static final int BUILTIN_BUNDLE_REVISION = 2;
+
     private final File activeDir;
     private final File stagingDir;
     private final File versionFile;
+    private final File apkVersionFile;
+    private final long currentApkVersionCode;
 
     public HotUpdateManager(Context context) {
         File base = context.getFilesDir();
         this.activeDir = new File(base, "web_active");
         this.stagingDir = new File(base, "web_staging");
         this.versionFile = new File(base, "web_active_version.txt");
+        this.apkVersionFile = new File(base, "web_active_apk_code.txt");
+        this.currentApkVersionCode = resolveApkVersionCode(context);
+
+        // 若 APK 升级到了新版本，自动清理旧版热更新包，避免旧 PC 的缓存界面覆盖新版 APK 内置界面
+        if (hasActiveBundle()) {
+            String savedApkCode = readTextFile(apkVersionFile);
+            if (!String.valueOf(currentApkVersionCode).equals(savedApkCode)) {
+                rollbackToBuiltin();
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static long resolveApkVersionCode(Context context) {
+        try {
+            PackageInfo pi = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return pi.getLongVersionCode();
+            }
+            return pi.versionCode;
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     public boolean hasActiveBundle() {
@@ -47,6 +77,10 @@ public final class HotUpdateManager {
         if (versionFile.exists()) {
             //noinspection ResultOfMethodCallIgnored
             versionFile.delete();
+        }
+        if (apkVersionFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            apkVersionFile.delete();
         }
     }
 
@@ -85,6 +119,15 @@ public final class HotUpdateManager {
             }
 
             String remoteVersion = manifest.optString("version", "");
+            int remoteRevision = manifest.optInt("bundleRevision", 1);
+            if (remoteRevision < BUILTIN_BUNDLE_REVISION) {
+                out.put("ok", true);
+                out.put("updated", false);
+                out.put("skipped", true);
+                out.put("reason", "pc_bundle_older_than_apk");
+                out.put("version", remoteVersion);
+                return out;
+            }
             String remoteBundleHash = manifest.optString("bundleHash", remoteVersion);
             String currentHash = readLocalVersion();
             if (!remoteBundleHash.isEmpty() && remoteBundleHash.equals(currentHash) && hasActiveBundle()) {
@@ -156,6 +199,7 @@ public final class HotUpdateManager {
                 throw new IllegalStateException("切换热更新目录失败");
             }
             writeLocalVersion(remoteBundleHash);
+            writeTextFile(apkVersionFile, String.valueOf(currentApkVersionCode));
 
             out.put("ok", true);
             out.put("updated", true);
@@ -171,8 +215,16 @@ public final class HotUpdateManager {
     }
 
     private String readLocalVersion() {
-        if (!versionFile.isFile()) return "";
-        try (FileInputStream fis = new FileInputStream(versionFile);
+        return readTextFile(versionFile);
+    }
+
+    private void writeLocalVersion(String v) throws Exception {
+        writeTextFile(versionFile, v);
+    }
+
+    private static String readTextFile(File f) {
+        if (f == null || !f.isFile()) return "";
+        try (FileInputStream fis = new FileInputStream(f);
              ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
             byte[] buf = new byte[1024];
             int n;
@@ -185,8 +237,8 @@ public final class HotUpdateManager {
         }
     }
 
-    private void writeLocalVersion(String v) throws Exception {
-        try (FileOutputStream fos = new FileOutputStream(versionFile)) {
+    private static void writeTextFile(File f, String v) throws Exception {
+        try (FileOutputStream fos = new FileOutputStream(f)) {
             fos.write((v == null ? "" : v).getBytes(StandardCharsets.UTF_8));
         }
     }

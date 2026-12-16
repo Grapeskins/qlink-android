@@ -103,6 +103,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.ImageButton;
@@ -631,12 +632,18 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         }
 
         // Check if the user has enabled performance stats overlay
+        applyPerformanceOverlayCorner();
+        if (performanceOverlayBig != null) {
+            performanceOverlayBig.setOnClickListener(v -> toggleHUDCorner());
+        }
         if (prefConfig.enablePerfOverlay) {
             performanceOverlayView.setVisibility(View.VISIBLE);
             if (prefConfig.enablePerfOverlayLite) {
                 performanceOverlayLite.setVisibility(View.VISIBLE);
                 if(prefConfig.enablePerfOverlayLiteDialog){
                     performanceOverlayLite.setOnClickListener(v -> showGameMenu(null));
+                } else {
+                    performanceOverlayLite.setOnClickListener(v -> toggleHUDCorner());
                 }
             } else {
                 performanceOverlayBig.setVisibility(View.VISIBLE);
@@ -4207,9 +4214,39 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
         updateZoomButtonAppearance();
     }
 
+    private void applyPerformanceOverlayCorner() {
+        boolean topRight = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE).getBoolean("qlink_hud_top_right", false);
+        int hGravity = topRight ? Gravity.END : Gravity.START;
+        int marginPx = (int) (10 * getResources().getDisplayMetrics().density);
+        if (performanceOverlayBig != null && performanceOverlayBig.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) performanceOverlayBig.getLayoutParams();
+            lp.gravity = hGravity;
+            lp.setMarginStart(marginPx);
+            lp.setMarginEnd(marginPx);
+            performanceOverlayBig.setLayoutParams(lp);
+            performanceOverlayBig.setGravity(hGravity);
+        }
+        if (performanceOverlayLite != null && performanceOverlayLite.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) performanceOverlayLite.getLayoutParams();
+            lp.gravity = hGravity;
+            lp.setMarginStart(marginPx);
+            lp.setMarginEnd(marginPx);
+            performanceOverlayLite.setLayoutParams(lp);
+        }
+    }
+
+    public void toggleHUDCorner() {
+        SharedPreferences sp = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE);
+        boolean next = !sp.getBoolean("qlink_hud_top_right", false);
+        sp.edit().putBoolean("qlink_hud_top_right", next).apply();
+        applyPerformanceOverlayCorner();
+        Toast.makeText(this, next ? "状态浮窗已移至右上角" : "状态浮窗已移至左上角", Toast.LENGTH_SHORT).show();
+    }
+
     public void toggleHUD() {
         prefConfig.enablePerfOverlay = !prefConfig.enablePerfOverlay;
         if (prefConfig.enablePerfOverlay) {
+            applyPerformanceOverlayCorner();
             performanceOverlayView.setVisibility(View.VISIBLE);
             if(prefConfig.enablePerfOverlayLite){
                 performanceOverlayLite.setVisibility(View.VISIBLE);

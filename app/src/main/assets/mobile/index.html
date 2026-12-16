@@ -18,23 +18,34 @@
         </div>
       </div>
       <div class="m-header-actions">
-        <button class="m-icon-btn" id="btn-m-scan-top" title="扫码绑定电脑" style="display:none;">📷</button>
+        <button class="m-icon-btn" id="btn-m-scan-top" title="扫码添加或切换电脑">📷</button>
         <button class="m-icon-btn" id="btn-m-refresh" title="刷新状态">↻</button>
       </div>
     </header>
 
     <!-- Token pairing prompt (shown when unbound) -->
     <section class="m-card m-auth-card" id="m-auth-panel" style="display:none;">
-      <div class="m-card-title">🔐 连接到 QLink 加密网关</div>
-      <p class="m-hint">请扫描 PC 端「设置 → 手机扫码绑定」二维码，或粘贴配对码 (qlink://pair...) / 64 位安全令牌。</p>
+      <div class="m-card-title">🔐 绑定电脑端 QLink</div>
+      <p class="m-hint">打开任意一台已安装 QLink 的电脑 →「设置 → 手机端扫码连接」，扫一扫即可绑定（可扫码添加多台电脑，自动切换在线主机）。</p>
       <button class="m-btn m-btn-primary m-full" id="btn-m-scan-qr" style="display:none; margin-bottom:10px;">📷 扫描电脑端二维码一键绑定</button>
-      <input id="m-token-input" class="m-input" type="text" placeholder="粘贴配对码 (qlink://pair...) 或安全令牌" />
-      <button class="m-btn m-btn-secondary m-full" id="btn-m-save-token" style="margin-top:10px;">连接网关</button>
+      <input id="m-token-input" class="m-input" type="text" placeholder="或粘贴电脑端复制的配对码 (qlink://pair...)" />
+      <button class="m-btn m-btn-secondary m-full" id="btn-m-save-token" style="margin-top:10px;">连接电脑</button>
     </section>
 
     <main class="m-main">
       <!-- TAB 1: DEVICES & POWER -->
       <section class="m-tab active" id="mtab-devices">
+        <!-- Offline helper banner -->
+        <div class="m-offline-banner" id="m-offline-banner" style="display:none;">
+          <div class="m-offline-title">⚠️ 当前连不上已绑定的电脑</div>
+          <div class="m-offline-desc" id="m-offline-desc">
+            如果你在外面用 4G/5G，请先在家里电脑「设置 → 手机端扫码连接」点一次「一键开通 4G/5G 外网直连」；如果连上了同 Wi-Fi 或想换绑另一台电脑，点下方重新扫码即可。
+          </div>
+          <div class="m-offline-actions">
+            <button class="m-btn m-btn-primary" id="btn-m-offline-scan" style="flex:1; padding:9px 12px; font-size:13px;">📷 重新扫码 / 切换电脑</button>
+            <button class="m-btn m-btn-secondary" id="btn-m-offline-retry" style="padding:9px 14px; font-size:13px;">↻ 重试</button>
+          </div>
+        </div>
         <!-- Active boot progress tracker -->
         <div class="m-boot-tracker" id="m-boot-tracker" style="display:none;">
           <div class="m-boot-head">
@@ -79,29 +90,48 @@
         </div>
       </section>
 
-      <!-- TAB 3: CLIPBOARD -->
+      <!-- TAB 3: CLIPBOARD (AUTO BIDIRECTIONAL SYNC) -->
       <section class="m-tab" id="mtab-clipboard">
         <div class="m-card">
-          <div class="m-field-label">目标电脑</div>
+          <div class="m-field-label">同步目标电脑</div>
           <select id="m-clip-device" class="m-select"></select>
 
-          <div class="m-clip-actions" style="margin-top:12px;">
-            <button class="m-btn m-btn-secondary" id="btn-m-clip-pull" style="flex:1;">↓ 读取电脑剪贴板</button>
-            <button class="m-btn m-btn-primary" id="btn-m-clip-push" style="flex:1;">↑ 发送到电脑</button>
+          <div class="m-auto-clip-row">
+            <div>
+              <div style="font-size:14px; font-weight:700;">✨ 自动双向剪贴板同步</div>
+              <div id="m-clip-auto-status" style="font-size:12px; color:var(--muted); margin-top:3px;">
+                电脑复制 → 自动写入手机直接粘贴；手机复制 → 自动传给电脑 Ctrl+V
+              </div>
+            </div>
+            <input type="checkbox" id="chk-m-clip-auto" class="m-switch" checked />
           </div>
 
-          <textarea id="m-clip-text" class="m-textarea" rows="7" placeholder="在这里输入或粘贴文字，一键发送到电脑剪贴板；或点上方按钮把电脑剪贴板拉到手机..."></textarea>
-
-          <div class="m-clip-tools">
-            <button class="m-chip-btn" id="btn-m-clip-paste-phone">粘贴手机剪贴板</button>
-            <button class="m-chip-btn" id="btn-m-clip-copy">复制下方文字到手机</button>
-            <button class="m-chip-btn" id="btn-m-clip-clear">清空</button>
+          <div class="m-clip-preview">
+            <div class="m-clip-preview-head">
+              <span id="m-clip-last-dir">最近同步内容</span>
+              <button class="m-chip-btn" id="btn-m-clip-sync-now">立即双向同步</button>
+            </div>
+            <div id="m-clip-preview-text" class="m-clip-preview-body">等待剪贴板内容…在电脑或手机任意一端复制文字即可自动同步</div>
           </div>
 
           <div id="m-clip-img-wrap" style="display:none; margin-top:12px;">
             <div class="m-hint">电脑剪贴板图片预览：</div>
             <img id="m-clip-img" class="m-clip-img" alt="剪贴板图片" />
           </div>
+
+          <details class="m-manual-fold">
+            <summary>手动编辑 / 临时发送（平时无需操作）</summary>
+            <textarea id="m-clip-text" class="m-textarea" rows="4" placeholder="如需临时编辑文字再发送，可在此输入..."></textarea>
+            <div class="m-clip-actions" style="margin-top:10px; display:flex; gap:8px;">
+              <button class="m-btn m-btn-secondary" id="btn-m-clip-pull" style="flex:1;">↓ 拉取电脑</button>
+              <button class="m-btn m-btn-primary" id="btn-m-clip-push" style="flex:1;">↑ 发送到电脑</button>
+            </div>
+            <div class="m-clip-tools" style="margin-top:8px;">
+              <button class="m-chip-btn" id="btn-m-clip-paste-phone">读取手机剪贴板</button>
+              <button class="m-chip-btn" id="btn-m-clip-copy">复制到手机</button>
+              <button class="m-chip-btn" id="btn-m-clip-clear">清空</button>
+            </div>
+          </details>
         </div>
       </section>
     </main>

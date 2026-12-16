@@ -249,7 +249,8 @@ html, body {
   font-size: 12px;
   color: var(--muted);
   margin-top: 3px;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .m-dual-status {
@@ -267,6 +268,8 @@ html, body {
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: rgba(148, 163, 184, 0.12);
   color: var(--muted);
 }
@@ -327,6 +330,93 @@ html, body {
 
 .m-boot-step {
   color: var(--muted);
+}
+
+.m-offline-banner {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  margin-bottom: 12px;
+}
+
+.m-offline-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #fde68a;
+  margin-bottom: 5px;
+}
+
+.m-offline-desc {
+  font-size: 12px;
+  color: #cbd5e1;
+  line-height: 1.55;
+  margin-bottom: 10px;
+}
+
+.m-offline-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.m-auto-clip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+  margin-top: 12px;
+}
+
+.m-switch {
+  width: 44px;
+  height: 24px;
+  accent-color: var(--primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.m-clip-preview {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #0b1220;
+  border: 1px solid var(--border);
+}
+
+.m-clip-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.m-clip-preview-body {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.m-manual-fold {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.m-manual-fold summary {
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
 }
 
 .m-boot-step.done {

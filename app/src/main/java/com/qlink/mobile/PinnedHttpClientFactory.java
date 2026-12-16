@@ -90,8 +90,8 @@ public final class PinnedHttpClientFactory {
                 OkHttpClient client = new OkHttpClient.Builder()
                         .sslSocketFactory(sslContext.getSocketFactory(), trustManager)
                         .hostnameVerifier((hostname, session) -> true)
-                        .connectTimeout(10, TimeUnit.SECONDS)
-                        .readTimeout(30, TimeUnit.SECONDS)
+                        .connectTimeout(4, TimeUnit.SECONDS)
+                        .readTimeout(25, TimeUnit.SECONDS)
                         .writeTimeout(60, TimeUnit.SECONDS)
                         .retryOnConnectionFailure(false)
                         .build();

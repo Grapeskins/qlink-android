@@ -2,6 +2,7 @@
   const STORAGE_TOKEN_KEY = 'qlink_mobile_token'
   const STORAGE_CONFIG_KEY = 'qlink_mobile_config'
   const STORAGE_SNAP_KEY = 'qlink_mobile_cached_snapshot'
+  const STORAGE_AUTOCLIP_KEY = 'qlink_mobile_autoclip'
 
   let mobileToken = ''
   let nativeConfig = {
@@ -10,6 +11,8 @@
     token: '',
     certSha256: '',
     hostName: '',
+    gateways: [],
+    activeGatewayId: '',
   }
   let activeBaseUrl = ''
   let lastSnapshot = null
@@ -17,6 +20,10 @@
   let bootTrackerTimer = null
   let bootTrackState = null
   let hotUpdateChecked = false
+  let autoClipEnabled = true
+  let lastSyncedClipText = ''
+  let autoClipBusy = false
+  let refreshInFlight = false
 
   // --- Native Android Bridge (window.QLinkBridge) ---
   function isNativeApp() {
@@ -104,13 +111,76 @@
     showToast._t = setTimeout(() => el.classList.remove('show'), ms)
   }
 
+  function normalizeGatewayEntry(g) {
+    if (!g || typeof g !== 'object') return null
+    const baseUrl = String(g.baseUrl || '').replace(/\/+$/, '')
+    const lanUrl = String(g.lanUrl || '').replace(/\/+$/, '')
+    const token = String(g.token || '').trim()
+    const certSha256 = String(g.certSha256 || '').replace(/:/g, '').trim().toLowerCase()
+    const hostName = String(g.hostName || '').trim()
+    if (!token && !baseUrl && !lanUrl) return null
+    const id = String(g.id || certSha256 || hostName || baseUrl || lanUrl || `gw_${Date.now()}`).trim()
+    return {
+      id,
+      baseUrl,
+      lanUrl,
+      token,
+      certSha256,
+      hostName,
+      updatedAt: Number(g.updatedAt) || Date.now(),
+    }
+  }
+
+  function upsertGateway(entry, makeActive = true) {
+    const norm = normalizeGatewayEntry(entry)
+    if (!norm) return null
+    const list = Array.isArray(nativeConfig.gateways) ? nativeConfig.gateways.map(normalizeGatewayEntry).filter(Boolean) : []
+    const idx = list.findIndex((g) =>
+      (norm.certSha256 && g.certSha256 && g.certSha256 === norm.certSha256) ||
+      (norm.id && g.id === norm.id) ||
+      (norm.hostName && g.hostName && g.hostName === norm.hostName)
+    )
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], ...norm, updatedAt: Date.now() }
+    } else {
+      list.unshift(norm)
+    }
+    nativeConfig.gateways = list.slice(0, 10)
+    if (makeActive) {
+      nativeConfig.activeGatewayId = norm.id
+      nativeConfig.baseUrl = norm.baseUrl
+      nativeConfig.lanUrl = norm.lanUrl
+      nativeConfig.token = norm.token
+      nativeConfig.certSha256 = norm.certSha256
+      nativeConfig.hostName = norm.hostName
+      mobileToken = norm.token
+      activeBaseUrl = norm.lanUrl || norm.baseUrl || ''
+    }
+    return norm
+  }
+
   function persistConfig() {
+    const list = Array.isArray(nativeConfig.gateways)
+      ? nativeConfig.gateways.map(normalizeGatewayEntry).filter(Boolean)
+      : []
+    if (!list.length && (nativeConfig.baseUrl || nativeConfig.lanUrl || mobileToken)) {
+      const single = normalizeGatewayEntry({
+        baseUrl: nativeConfig.baseUrl,
+        lanUrl: nativeConfig.lanUrl,
+        token: mobileToken || nativeConfig.token,
+        certSha256: nativeConfig.certSha256,
+        hostName: nativeConfig.hostName,
+      })
+      if (single) list.push(single)
+    }
     const payload = {
       baseUrl: nativeConfig.baseUrl || '',
       lanUrl: nativeConfig.lanUrl || '',
       token: mobileToken || nativeConfig.token || '',
       certSha256: nativeConfig.certSha256 || '',
       hostName: nativeConfig.hostName || '',
+      gateways: list,
+      activeGatewayId: nativeConfig.activeGatewayId || list[0]?.id || '',
     }
     nativeConfig = payload
     try { localStorage.setItem(STORAGE_TOKEN_KEY, payload.token) } catch {}
@@ -179,41 +249,53 @@
     return ''
   }
 
+  function hydrateConfigObject(parsed) {
+    if (!parsed || typeof parsed !== 'object') return
+    const rawList = Array.isArray(parsed.gateways) ? parsed.gateways.map(normalizeGatewayEntry).filter(Boolean) : []
+    const topSingle = normalizeGatewayEntry({
+      baseUrl: parsed.baseUrl,
+      lanUrl: parsed.lanUrl,
+      token: parsed.token,
+      certSha256: parsed.certSha256,
+      hostName: parsed.hostName,
+    })
+    if (topSingle && !rawList.some((g) => (topSingle.certSha256 && g.certSha256 === topSingle.certSha256) || g.id === topSingle.id)) {
+      rawList.unshift(topSingle)
+    }
+    const active = rawList.find((g) => g.id === parsed.activeGatewayId) || rawList[0] || topSingle
+    nativeConfig = {
+      baseUrl: active?.baseUrl || String(parsed.baseUrl || '').replace(/\/+$/, ''),
+      lanUrl: active?.lanUrl || String(parsed.lanUrl || '').replace(/\/+$/, ''),
+      token: active?.token || String(parsed.token || '').trim(),
+      certSha256: active?.certSha256 || String(parsed.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
+      hostName: active?.hostName || String(parsed.hostName || '').trim(),
+      gateways: rawList,
+      activeGatewayId: active?.id || '',
+    }
+    if (nativeConfig.token) mobileToken = nativeConfig.token
+    activeBaseUrl = nativeConfig.lanUrl || nativeConfig.baseUrl || ''
+  }
+
   function initConfigAndToken() {
+    // 0. Restore auto-clipboard preference (default ON)
+    try {
+      const savedAuto = localStorage.getItem(STORAGE_AUTOCLIP_KEY)
+      autoClipEnabled = savedAuto === null ? true : savedAuto === '1'
+    } catch {}
+
     // 1. Native Android SharedPreferences config
     if (window.QLinkBridge && typeof window.QLinkBridge.loadConfigJson === 'function') {
       try {
         const raw = window.QLinkBridge.loadConfigJson()
-        const parsed = JSON.parse(raw || '{}')
-        if (parsed && typeof parsed === 'object') {
-          nativeConfig = {
-            baseUrl: String(parsed.baseUrl || '').replace(/\/+$/, ''),
-            lanUrl: String(parsed.lanUrl || '').replace(/\/+$/, ''),
-            token: String(parsed.token || '').trim(),
-            certSha256: String(parsed.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
-            hostName: String(parsed.hostName || '').trim(),
-          }
-          if (nativeConfig.token) mobileToken = nativeConfig.token
-          activeBaseUrl = nativeConfig.baseUrl || nativeConfig.lanUrl || ''
-        }
+        hydrateConfigObject(JSON.parse(raw || '{}'))
       } catch {}
     }
 
     // 2. Fallback to localStorage config
-    if (!mobileToken || (isNativeApp() && !nativeConfig.baseUrl)) {
+    if (!mobileToken || (isNativeApp() && !nativeConfig.baseUrl && !nativeConfig.lanUrl)) {
       try {
         const savedCfg = JSON.parse(localStorage.getItem(STORAGE_CONFIG_KEY) || '{}')
-        if (savedCfg && typeof savedCfg === 'object') {
-          nativeConfig = {
-            baseUrl: nativeConfig.baseUrl || String(savedCfg.baseUrl || '').replace(/\/+$/, ''),
-            lanUrl: nativeConfig.lanUrl || String(savedCfg.lanUrl || '').replace(/\/+$/, ''),
-            token: nativeConfig.token || String(savedCfg.token || '').trim(),
-            certSha256: nativeConfig.certSha256 || String(savedCfg.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
-            hostName: nativeConfig.hostName || String(savedCfg.hostName || '').trim(),
-          }
-          if (!mobileToken && nativeConfig.token) mobileToken = nativeConfig.token
-          if (!activeBaseUrl) activeBaseUrl = nativeConfig.baseUrl || nativeConfig.lanUrl || ''
-        }
+        hydrateConfigObject(savedCfg)
       } catch {}
     }
 
@@ -247,36 +329,127 @@
   }
 
   async function nativeRequestWithFailover(path, method, headers, bodyStr) {
-    const candidates = []
-    if (activeBaseUrl) candidates.push(activeBaseUrl)
-    if (nativeConfig.baseUrl && !candidates.includes(nativeConfig.baseUrl)) candidates.push(nativeConfig.baseUrl)
-    if (nativeConfig.lanUrl && !candidates.includes(nativeConfig.lanUrl)) candidates.push(nativeConfig.lanUrl)
+    // Build ordered list of { gw, url } candidates across active gateway AND all other paired gateways
+    const gateways = Array.isArray(nativeConfig.gateways) && nativeConfig.gateways.length
+      ? [...nativeConfig.gateways]
+      : (nativeConfig.baseUrl || nativeConfig.lanUrl
+          ? [{
+              id: nativeConfig.activeGatewayId || 'default',
+              baseUrl: nativeConfig.baseUrl,
+              lanUrl: nativeConfig.lanUrl,
+              token: mobileToken || nativeConfig.token,
+              certSha256: nativeConfig.certSha256,
+              hostName: nativeConfig.hostName,
+            }]
+          : [])
 
-    if (!candidates.length) {
-      throw new Error('未配置电脑网关地址，请先扫码绑定')
+    // Put active gateway first
+    gateways.sort((a, b) => (a.id === nativeConfig.activeGatewayId ? -1 : (b.id === nativeConfig.activeGatewayId ? 1 : 0)))
+
+    const attempts = []
+    const seen = new Set()
+    const pushAttempt = (gw, base) => {
+      const clean = String(base || '').replace(/\/+$/, '')
+      if (!clean) return
+      const key = `${gw.id}|${clean}`
+      if (seen.has(key)) return
+      seen.add(key)
+      attempts.push({ gw, base: clean })
     }
 
-    let lastErr = null
-    for (const base of candidates) {
-      const url = `${base.replace(/\/+$/, '')}${path}`
+    for (const gw of gateways) {
+      if (gw.id === nativeConfig.activeGatewayId && activeBaseUrl) pushAttempt(gw, activeBaseUrl)
+      pushAttempt(gw, gw.lanUrl)
+      pushAttempt(gw, gw.baseUrl)
+    }
+
+    if (!attempts.length) {
+      throw new Error('未绑定电脑，请先扫码绑定')
+    }
+
+    const executeAttempt = async ({ gw, base }) => {
+      const url = `${base}${path}`
+      const reqHeaders = { ...headers, 'x-qlink-mobile-token': gw.token || mobileToken }
       const res = await callNative('apiRequest', [
         method,
         url,
-        JSON.stringify(headers),
+        JSON.stringify(reqHeaders),
         bodyStr,
-        nativeConfig.certSha256 || '',
-      ])
+        gw.certSha256 || '',
+      ], 15000)
       if (res && Number(res.status) > 0) {
-        activeBaseUrl = base.replace(/\/+$/, '')
-        let parsed = { ok: Boolean(res.ok), error: res.error || `HTTP ${res.status}` }
-        if (res.body) {
-          try { parsed = JSON.parse(res.body) } catch {}
-        }
-        return { status: Number(res.status), data: parsed }
+        return { gw, base, res }
       }
-      lastErr = new Error(res?.error || '网关暂不可达')
+      throw new Error(res?.error || '电脑暂不可达')
     }
-    throw lastErr || new Error('网关暂不可达')
+
+    const commitHit = ({ gw, base, res }) => {
+      activeBaseUrl = base
+      if (gw.id && gw.id !== nativeConfig.activeGatewayId) {
+        // 自动故障转移到另一台在线的已配对电脑
+        nativeConfig.activeGatewayId = gw.id
+        nativeConfig.baseUrl = gw.baseUrl
+        nativeConfig.lanUrl = gw.lanUrl
+        nativeConfig.token = gw.token
+        nativeConfig.certSha256 = gw.certSha256
+        nativeConfig.hostName = gw.hostName
+        mobileToken = gw.token || mobileToken
+        persistConfig()
+      }
+      let parsed = { ok: Boolean(res.ok), error: res.error || `HTTP ${res.status}` }
+      if (res.body) {
+        try { parsed = JSON.parse(res.body) } catch {}
+      }
+      return { status: Number(res.status), data: parsed }
+    }
+
+    const raceFirstOk = (batch) => new Promise((resolve, reject) => {
+      if (!batch.length) return reject(new Error('电脑暂不可达'))
+      let remaining = batch.length
+      let settled = false
+      let lastErr = null
+      for (const item of batch) {
+        executeAttempt(item).then(
+          (hit) => {
+            if (!settled) {
+              settled = true
+              resolve(hit)
+            }
+          },
+          (err) => {
+            lastErr = err
+            remaining -= 1
+            if (remaining === 0 && !settled) {
+              reject(lastErr || new Error('电脑暂不可达'))
+            }
+          }
+        )
+      }
+    })
+
+    // GET 请求优先并行竞速当前主机的局域网/公网地址，失败再并行故障转移到其他已配对电脑（避免 5G 下串行干等超时）
+    if (method === 'GET' || method === 'HEAD') {
+      const activeBatch = attempts.filter((a) => a.gw.id === nativeConfig.activeGatewayId)
+      const fallbackBatch = attempts.filter((a) => a.gw.id !== nativeConfig.activeGatewayId)
+      if (activeBatch.length) {
+        try {
+          return commitHit(await raceFirstOk(activeBatch))
+        } catch (err) {
+          if (!fallbackBatch.length) throw err
+        }
+      }
+      return commitHit(await raceFirstOk(fallbackBatch.length ? fallbackBatch : attempts))
+    }
+
+    let lastErr = null
+    for (const item of attempts) {
+      try {
+        return commitHit(await executeAttempt(item))
+      } catch (err) {
+        lastErr = err
+      }
+    }
+    throw lastErr || new Error('电脑暂不可达')
   }
 
   async function apiFetch(path, opts = {}) {
@@ -801,46 +974,121 @@
   document.getElementById('btn-m-files-refresh').addEventListener('click', refreshPcFileList)
   document.getElementById('m-file-device').addEventListener('change', refreshPcFileList)
 
-  // --- Bidirectional Clipboard ---
-  document.getElementById('btn-m-clip-pull').addEventListener('click', async () => {
-    const deviceId = document.getElementById('m-clip-device').value || 'local'
-    try {
-      const { status, data } = await apiFetch(`/api/clipboard?deviceId=${encodeURIComponent(deviceId)}`)
-      if (status !== 200 || !data.ok) {
-        return showToast(data.error || '读取电脑剪贴板失败')
-      }
-      const imgWrap = document.getElementById('m-clip-img-wrap')
-      if (data.type === 'image' && data.base64) {
-        document.getElementById('m-clip-img').src = `data:image/png;base64,${data.base64}`
-        imgWrap.style.display = 'block'
-        showToast('已拉取电脑剪贴板图片')
-      } else {
-        imgWrap.style.display = 'none'
-        document.getElementById('m-clip-text').value = data.text || ''
-        showToast(data.text ? '已读取电脑剪贴板文字' : '电脑剪贴板当前为空')
-      }
-    } catch {
-      showToast('网关离线，无法读取电脑剪贴板')
-    }
-  })
+  // --- Auto Bidirectional Clipboard Sync ---
+  function updateClipPreview(text, dirLabel) {
+    const prevEl = document.getElementById('m-clip-preview-text')
+    const dirEl = document.getElementById('m-clip-last-dir')
+    const taEl = document.getElementById('m-clip-text')
+    if (prevEl && text) prevEl.textContent = text
+    if (dirEl && dirLabel) dirEl.textContent = dirLabel
+    if (taEl && text && document.activeElement !== taEl) taEl.value = text
+  }
 
-  document.getElementById('btn-m-clip-push').addEventListener('click', async () => {
-    const deviceId = document.getElementById('m-clip-device').value || 'local'
-    const text = document.getElementById('m-clip-text').value
-    if (!text) return showToast('请先输入要发送的文字')
+  async function pushPhoneClipboardToPc(text, silent = false) {
+    const clean = String(text || '')
+    if (!clean || clean === lastSyncedClipText) return false
+    if (!lastSnapshot) return false
+    const deviceId = document.getElementById('m-clip-device')?.value || 'local'
     try {
       const { status, data } = await apiFetch(`/api/clipboard?deviceId=${encodeURIComponent(deviceId)}`, {
         method: 'POST',
-        json: { type: 'text', text },
+        json: { type: 'text', text: clean },
       })
       if (status === 200 && data.ok) {
-        showToast('已发送到电脑剪贴板，直接在电脑按 Ctrl+V 粘贴')
-      } else {
-        showToast(data.error || '发送失败')
+        lastSyncedClipText = clean
+        updateClipPreview(clean, '📱→🖥 已自动同步到电脑（直接 Ctrl+V）')
+        if (!silent) showToast('手机剪贴板已自动同步到电脑，直接 Ctrl+V', 2200)
+        return true
       }
+    } catch {}
+    return false
+  }
+
+  async function pullPcClipboardToPhone(silent = true) {
+    if (autoClipBusy || !lastSnapshot) return false
+    autoClipBusy = true
+    try {
+      const deviceId = document.getElementById('m-clip-device')?.value || 'local'
+      const { status, data } = await apiFetch(`/api/clipboard?deviceId=${encodeURIComponent(deviceId)}`)
+      if (status !== 200 || !data.ok) return false
+
+      const imgWrap = document.getElementById('m-clip-img-wrap')
+      if (data.type === 'image' && data.base64) {
+        document.getElementById('m-clip-img').src = `data:image/png;base64,${data.base64}`
+        if (imgWrap) imgWrap.style.display = 'block'
+        return true
+      }
+      if (imgWrap) imgWrap.style.display = 'none'
+      const pcText = String(data.text || '')
+      if (!pcText || pcText === lastSyncedClipText) return false
+
+      lastSyncedClipText = pcText
+      updateClipPreview(pcText, '🖥→📱 已自动同步到手机（直接粘贴）')
+      if (isNativeApp() && typeof window.QLinkBridge.writeClipboard === 'function') {
+        window.QLinkBridge.writeClipboard(pcText)
+        if (!silent) showToast('电脑剪贴板已同步到手机，可直接粘贴', 2200)
+      } else if (navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(pcText) } catch {}
+      }
+      return true
     } catch {
-      showToast('网关离线，无法发送到电脑剪贴板')
+      return false
+    } finally {
+      autoClipBusy = false
     }
+  }
+
+  // Called natively by Android QLinkMainActivity when phone clipboard changes or app resumes
+  window.__qlinkPhoneClipboardChanged = function (text) {
+    if (!autoClipEnabled) return
+    const clean = String(text || '')
+    if (!clean || clean === lastSyncedClipText) return
+    pushPhoneClipboardToPc(clean, false)
+  }
+
+  const autoClipChk = document.getElementById('chk-m-clip-auto')
+  if (autoClipChk) {
+    autoClipChk.addEventListener('change', () => {
+      autoClipEnabled = Boolean(autoClipChk.checked)
+      try { localStorage.setItem(STORAGE_AUTOCLIP_KEY, autoClipEnabled ? '1' : '0') } catch {}
+      const st = document.getElementById('m-clip-auto-status')
+      if (st) {
+        st.textContent = autoClipEnabled
+          ? '电脑复制 → 自动写入手机直接粘贴；手机复制 → 自动传给电脑 Ctrl+V'
+          : '已暂停自动同步（可随时重新开启，或使用下方手动同步）'
+      }
+      showToast(autoClipEnabled ? '已开启自动双向剪贴板同步' : '已暂停自动同步', 2000)
+    })
+  }
+
+  document.getElementById('btn-m-clip-sync-now')?.addEventListener('click', async () => {
+    if (!lastSnapshot) return showToast('电脑当前离线，请先连接在线电脑')
+    // First check phone clipboard; if different from last synced, push to PC; otherwise pull from PC
+    let phoneText = ''
+    if (isNativeApp() && typeof window.QLinkBridge.readClipboard === 'function') {
+      try { phoneText = window.QLinkBridge.readClipboard() || '' } catch {}
+    }
+    if (phoneText && phoneText !== lastSyncedClipText) {
+      const ok = await pushPhoneClipboardToPc(phoneText, false)
+      if (ok) return
+    }
+    const pulled = await pullPcClipboardToPhone(false)
+    if (!pulled) showToast('两端剪贴板已保持一致', 1800)
+  })
+
+  // Manual fallback controls (inside collapsible details)
+  document.getElementById('btn-m-clip-pull')?.addEventListener('click', async () => {
+    lastSyncedClipText = ''
+    const ok = await pullPcClipboardToPhone(false)
+    if (!ok) showToast('电脑剪贴板为空或暂不可达')
+  })
+
+  document.getElementById('btn-m-clip-push')?.addEventListener('click', async () => {
+    const text = document.getElementById('m-clip-text').value
+    if (!text) return showToast('请先输入要发送的文字')
+    lastSyncedClipText = ''
+    const ok = await pushPhoneClipboardToPc(text, false)
+    if (!ok) showToast('发送失败，请检查电脑连接')
   })
 
   document.getElementById('btn-m-clip-paste-phone')?.addEventListener('click', async () => {
@@ -852,10 +1100,10 @@
     }
     if (!text) return showToast('手机剪贴板为空或未授权读取')
     document.getElementById('m-clip-text').value = text
-    showToast('已粘贴手机剪贴板内容')
+    showToast('已读取手机剪贴板内容')
   })
 
-  document.getElementById('btn-m-clip-copy').addEventListener('click', async () => {
+  document.getElementById('btn-m-clip-copy')?.addEventListener('click', async () => {
     const text = document.getElementById('m-clip-text').value
     if (!text) return showToast('没有可复制的内容')
     if (isNativeApp() && typeof window.QLinkBridge.writeClipboard === 'function') {
@@ -873,15 +1121,20 @@
     }
   })
 
-  document.getElementById('btn-m-clip-clear').addEventListener('click', () => {
+  document.getElementById('btn-m-clip-clear')?.addEventListener('click', () => {
     document.getElementById('m-clip-text').value = ''
     document.getElementById('m-clip-img-wrap').style.display = 'none'
   })
 
-  // --- QR Code Pairing ---
+  // --- QR Code Pairing (supports adding / switching multiple PCs) ---
   async function startNativeQrScan() {
     if (!isNativeApp() || typeof window.QLinkBridge.scanQrCode !== 'function') {
-      return showToast('请在 Android QLink App 中使用扫码绑定')
+      // Browser fallback: toggle pairing input panel so user can paste a new pairing code
+      const authPanel = document.getElementById('m-auth-panel')
+      if (authPanel) {
+        authPanel.style.display = authPanel.style.display === 'none' ? 'block' : 'none'
+      }
+      return
     }
     try {
       const res = await callNative('scanQrCode', [], 120000)
@@ -893,12 +1146,10 @@
       if (!parsed || !parsed.token || (!parsed.baseUrl && !parsed.lanUrl)) {
         return showToast('二维码格式无效，请扫描电脑端 QLink 设置页的绑定二维码', 4500)
       }
-      nativeConfig = parsed
-      mobileToken = parsed.token
-      activeBaseUrl = parsed.baseUrl || parsed.lanUrl || ''
+      upsertGateway(parsed, true)
       persistConfig()
       hotUpdateChecked = false
-      showToast(`已绑定电脑：${parsed.hostName || activeBaseUrl}`)
+      showToast(`已绑定并切换到电脑：${parsed.hostName || activeBaseUrl}`)
       await refreshSnapshot()
     } catch (err) {
       showToast(err?.message || '扫码失败')
@@ -907,6 +1158,11 @@
 
   document.getElementById('btn-m-scan-qr')?.addEventListener('click', startNativeQrScan)
   document.getElementById('btn-m-scan-top')?.addEventListener('click', startNativeQrScan)
+  document.getElementById('btn-m-offline-scan')?.addEventListener('click', startNativeQrScan)
+  document.getElementById('btn-m-offline-retry')?.addEventListener('click', () => {
+    refreshSnapshot()
+    showToast('正在重新连接...', 1500)
+  })
 
   // --- Silent Hot Update Check (Native APK only) ---
   async function checkNativeHotUpdateOnce() {
@@ -924,12 +1180,17 @@
 
   // --- Snapshot & Auth ---
   async function refreshSnapshot(silent = false) {
+    if (refreshInFlight && silent) return
+    refreshInFlight = true
+    try {
     const statusEl = document.getElementById('m-gateway-status')
     const authPanel = document.getElementById('m-auth-panel')
+    const offlineBanner = document.getElementById('m-offline-banner')
 
     if (!mobileToken || (isNativeApp() && !getApiBase())) {
       statusEl.textContent = isNativeApp() ? '请扫码绑定电脑端 QLink' : '未绑定安全令牌'
       authPanel.style.display = 'block'
+      if (offlineBanner) offlineBanner.style.display = 'none'
       return
     }
     authPanel.style.display = 'none'
@@ -937,14 +1198,16 @@
     try {
       const { status, data } = await apiFetch('/api/snapshot')
       if (status === 401 || status === 429) {
-        statusEl.textContent = data.error || '令牌无效'
+        statusEl.textContent = data.error || '配对密钥已过期，请重新扫码'
         if (status === 401) authPanel.style.display = 'block'
-        if (!silent) showToast(data.error || '令牌校验失败')
+        if (offlineBanner) offlineBanner.style.display = 'none'
+        if (!silent) showToast(data.error || '配对密钥校验失败')
         return
       }
       if (!data.ok) throw new Error(data.error || '获取状态失败')
 
       lastSnapshot = data
+      if (offlineBanner) offlineBanner.style.display = 'none'
       allDevices = [
         ...(data.localDevice ? [data.localDevice] : []),
         ...(Array.isArray(data.devices) ? data.devices : []),
@@ -952,13 +1215,15 @@
       try {
         localStorage.setItem(STORAGE_SNAP_KEY, JSON.stringify(data))
       } catch {}
-      statusEl.textContent = `TLS 加密已连接 · v${data.appVersion || '3.4.0'}`
+      const hostLabel = data.localDevice?.name || nativeConfig.hostName || '已连接'
+      statusEl.textContent = `已连接 ${hostLabel} · 加密通道`
       hydrateDeviceSelectors()
       renderDevices(false)
       checkNativeHotUpdateOnce()
     } catch {
       lastSnapshot = null
-      statusEl.textContent = '网关离线 · 已切换离线缓存模式'
+      statusEl.textContent = '暂未连上电脑 · 已显示离线缓存'
+      if (offlineBanner) offlineBanner.style.display = 'block'
       try {
         const cached = JSON.parse(localStorage.getItem(STORAGE_SNAP_KEY) || 'null')
         if (cached) {
@@ -973,6 +1238,9 @@
       } catch {}
       renderDevices(true)
     }
+    } finally {
+      refreshInFlight = false
+    }
   }
 
   document.getElementById('btn-m-save-token').addEventListener('click', () => {
@@ -985,9 +1253,7 @@
     if (isNativeApp() && !parsed.baseUrl && !parsed.lanUrl) {
       return showToast('手机 App 请粘贴完整配对码 (qlink://pair...) 或点击上方扫码绑定', 4500)
     }
-    nativeConfig = parsed
-    mobileToken = parsed.token
-    activeBaseUrl = parsed.baseUrl || parsed.lanUrl || ''
+    upsertGateway(parsed, true)
     persistConfig()
     hotUpdateChecked = false
     refreshSnapshot()
@@ -1008,8 +1274,15 @@
 
   // Boot
   initConfigAndToken()
+  if (autoClipChk) autoClipChk.checked = autoClipEnabled
   refreshSnapshot()
   setInterval(() => refreshSnapshot(true), 12000)
+  // Auto pull PC clipboard to phone every 2.5s when foregrounded & online
+  setInterval(() => {
+    if (autoClipEnabled && lastSnapshot && !document.hidden) {
+      pullPcClipboardToPhone(true)
+    }
+  }, 2500)
 
   // Notify Android M2 5-second watchdog that WebView bundle loaded cleanly
   try {

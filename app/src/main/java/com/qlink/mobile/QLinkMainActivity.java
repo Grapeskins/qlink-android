@@ -88,6 +88,13 @@ public class QLinkMainActivity extends AppCompatActivity {
     private String pendingScanCallbackId = null;
     private ValueCallback<Uri[]> pendingFileCallback = null;
     private PendingNativeUpload pendingNativeUpload = null;
+    private volatile long ignoreClipUntil = 0L;
+    private volatile String lastEmittedClipText = "";
+    private volatile boolean clipBaselineCaptured = false;
+    private ClipboardManager clipboardManager = null;
+    private final ClipboardManager.OnPrimaryClipChangedListener clipChangedListener = () -> {
+        mainHandler.post(() -> checkAndEmitPhoneClipboard(false));
+    };
 
     private static final class PendingNativeUpload {
         final String callbackId;
@@ -235,6 +242,68 @@ public class QLinkMainActivity extends AppCompatActivity {
         });
 
         loadInitialBundle();
+
+        // 注册系统剪贴板监听：手机端复制文字后自动同步给电脑（无需手动粘贴发送）
+        try {
+            clipboardManager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboardManager != null) {
+                clipboardManager.addPrimaryClipChangedListener(clipChangedListener);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mainHandler.postDelayed(() -> checkAndEmitPhoneClipboard(true), 350);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            mainHandler.postDelayed(() -> checkAndEmitPhoneClipboard(true), 200);
+        }
+    }
+
+    private void checkAndEmitPhoneClipboard(boolean allowBaselineCapture) {
+        if (webView == null || !appReadySignaled) return;
+        if (System.currentTimeMillis() < ignoreClipUntil) return;
+        try {
+            ClipboardManager cm = clipboardManager != null
+                    ? clipboardManager
+                    : (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                if (allowBaselineCapture) clipBaselineCaptured = true;
+                return;
+            }
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                if (allowBaselineCapture) clipBaselineCaptured = true;
+                return;
+            }
+            CharSequence cs = clip.getItemAt(0).coerceToText(this);
+            if (cs == null) {
+                if (allowBaselineCapture) clipBaselineCaptured = true;
+                return;
+            }
+            String text = cs.toString();
+            if (text.isEmpty() || text.length() > 512 * 1024) {
+                if (allowBaselineCapture) clipBaselineCaptured = true;
+                return;
+            }
+            if (!clipBaselineCaptured && allowBaselineCapture) {
+                // 冷启动首次读取仅记录当前基线，避免把打开 App 前手机里的旧剪贴板误推覆盖电脑剪贴板
+                lastEmittedClipText = text;
+                clipBaselineCaptured = true;
+                return;
+            }
+            clipBaselineCaptured = true;
+            if (text.equals(lastEmittedClipText)) return;
+            lastEmittedClipText = text;
+            String js = "window.__qlinkPhoneClipboardChanged && window.__qlinkPhoneClipboardChanged(" + JSONObject.quote(text) + ");";
+            webView.evaluateJavascript(js, null);
+        } catch (Exception ignored) {}
     }
 
     private void loadInitialBundle() {
@@ -454,6 +523,11 @@ public class QLinkMainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        try {
+            if (clipboardManager != null) {
+                clipboardManager.removePrimaryClipChangedListener(clipChangedListener);
+            }
+        } catch (Exception ignored) {}
         executor.shutdownNow();
         if (webView != null) {
             webView.destroy();
@@ -561,11 +635,15 @@ public class QLinkMainActivity extends AppCompatActivity {
         public boolean writeClipboard(String text) {
             final AtomicBoolean ok = new AtomicBoolean(false);
             final CountDownLatch latch = new CountDownLatch(1);
+            final String safeText = text == null ? "" : text;
+            ignoreClipUntil = System.currentTimeMillis() + 2500L;
+            lastEmittedClipText = safeText;
+            clipBaselineCaptured = true;
             mainHandler.post(() -> {
                 try {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("QLink", text == null ? "" : text));
+                        cm.setPrimaryClip(ClipData.newPlainText("QLink", safeText));
                         ok.set(true);
                     }
                 } catch (Exception ignored) {
