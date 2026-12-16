@@ -32,12 +32,13 @@ jobs:
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.0.12077973"
 
       - name: Decode Release Keystore (if configured in Secrets)
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/qlink-release.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/qlink-release.jks" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/qlink-release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/qlink-release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Cache Gradle
         uses: actions/cache@v4
