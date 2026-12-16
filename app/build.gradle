@@ -11,8 +11,9 @@ android {
         minSdk 21
         targetSdk 34
 
-        versionName "3.4.0"
-        versionCode = 30400
+        versionName "4.0.0"
+        def qlinkBuildNum = (System.getenv("QLINK_BUILD_NUMBER") ?: "0").isInteger() ? System.getenv("QLINK_BUILD_NUMBER").toInteger() : 0
+        versionCode = 40000 + qlinkBuildNum
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -152,6 +153,8 @@ android {
 
             if (System.getenv("KEYSTORE_PATH") != null && new File(System.getenv("KEYSTORE_PATH")).exists()) {
                 signingConfig signingConfigs.qlinkRelease
+            } else if ("true".equalsIgnoreCase(System.getenv("CI"))) {
+                throw new GradleException("CI release build requires KEYSTORE_PATH to guarantee consistent signing for in-app APK updates!")
             } else {
                 signingConfig signingConfigs.debug
             }

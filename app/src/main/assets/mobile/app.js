@@ -1219,6 +1219,7 @@
       statusEl.textContent = `已连接 ${hostLabel} · 加密通道`
       hydrateDeviceSelectors()
       renderDevices(false)
+      renderBoundHostsSettings()
       checkNativeHotUpdateOnce()
     } catch {
       lastSnapshot = null
@@ -1272,10 +1273,243 @@
     if (cardScan) cardScan.style.display = 'block'
   }
 
+  // --- v4.0 Settings Tab: Overlay Preferences, Bound Hosts & In-App APK Updater ---
+  let pendingApkUpdateInfo = null
+
+  function initOverlaySettingsUi() {
+    const chk = document.getElementById('chk-m-overlay-enabled')
+    const sel = document.getElementById('sel-m-overlay-corner')
+    if (!chk || !sel) return
+    let enabled = false
+    let corner = 'top-right'
+    try {
+      if (window.QLinkBridge && typeof window.QLinkBridge.getOverlaySettings === 'function') {
+        const parsed = JSON.parse(window.QLinkBridge.getOverlaySettings() || '{}')
+        enabled = Boolean(parsed.enabled)
+        corner = parsed.corner === 'top-left' ? 'top-left' : 'top-right'
+      } else {
+        enabled = localStorage.getItem('qlink_overlay_enabled') === '1'
+        corner = localStorage.getItem('qlink_overlay_corner') === 'top-left' ? 'top-left' : 'top-right'
+      }
+    } catch {}
+    chk.checked = enabled
+    sel.value = corner
+
+    const saveOverlay = () => {
+      const nextEnabled = Boolean(chk.checked)
+      const nextCorner = sel.value === 'top-left' ? 'top-left' : 'top-right'
+      try {
+        localStorage.setItem('qlink_overlay_enabled', nextEnabled ? '1' : '0')
+        localStorage.setItem('qlink_overlay_corner', nextCorner)
+        if (window.QLinkBridge && typeof window.QLinkBridge.setOverlaySettings === 'function') {
+          window.QLinkBridge.setOverlaySettings(nextEnabled, nextCorner)
+        }
+      } catch {}
+      showToast(`串流浮窗已设为：${nextEnabled ? '默认开启' : '默认关闭'} · ${nextCorner === 'top-left' ? '左上角' : '右上角'}`)
+    }
+    chk.addEventListener('change', saveOverlay)
+    sel.addEventListener('change', saveOverlay)
+  }
+
+  function renderBoundHostsSettings() {
+    const listEl = document.getElementById('m-bound-hosts-list')
+    if (!listEl) return
+    const gws = Array.isArray(nativeConfig.gateways) ? nativeConfig.gateways : []
+    if (!gws.length) {
+      listEl.innerHTML = `<div class="m-empty-sm">暂无已绑定电脑，点击右上角「+ 扫码添加」</div>`
+      return
+    }
+    listEl.innerHTML = gws.map((g) => {
+      const isActive = g.id === nativeConfig.activeGatewayId
+      const name = escapeHtml(g.hostName || g.baseUrl || g.lanUrl || '未命名主机')
+      const addr = escapeHtml(g.lanUrl || g.baseUrl || '')
+      const id = escapeHtml(g.id)
+      return `
+        <div class="m-bound-item ${isActive ? 'active' : ''}">
+          <div class="m-bound-meta">
+            <div class="m-bound-name">${name}${isActive ? ' · 当前' : ''}</div>
+            <div class="m-bound-url">${addr}</div>
+          </div>
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            ${!isActive ? `<button class="m-chip-btn" data-switch-gw="${id}">切换</button>` : ''}
+            <button class="m-chip-btn" data-remove-gw="${id}">移除</button>
+          </div>
+        </div>
+      `
+    }).join('')
+  }
+
+  document.getElementById('m-bound-hosts-list')?.addEventListener('click', (e) => {
+    const swBtn = e.target.closest('[data-switch-gw]')
+    if (swBtn) {
+      const id = swBtn.dataset.switchGw
+      const found = (nativeConfig.gateways || []).find((g) => g.id === id)
+      if (found) {
+        upsertGateway(found, true)
+        persistConfig()
+        renderBoundHostsSettings()
+        refreshSnapshot()
+        showToast(`已切换到 ${found.hostName || '目标电脑'}`)
+      }
+      return
+    }
+    const rmBtn = e.target.closest('[data-remove-gw]')
+    if (rmBtn) {
+      const id = rmBtn.dataset.removeGw
+      nativeConfig.gateways = (nativeConfig.gateways || []).filter((g) => g.id !== id)
+      if (nativeConfig.activeGatewayId === id) {
+        const next = nativeConfig.gateways[0] || null
+        if (next) {
+          upsertGateway(next, true)
+        } else {
+          nativeConfig.activeGatewayId = ''
+          nativeConfig.baseUrl = ''
+          nativeConfig.lanUrl = ''
+          nativeConfig.token = ''
+          mobileToken = ''
+          activeBaseUrl = ''
+        }
+      }
+      persistConfig()
+      renderBoundHostsSettings()
+      refreshSnapshot()
+      showToast('已移除绑定主机')
+    }
+  })
+
+  document.getElementById('btn-m-settings-scan')?.addEventListener('click', () => {
+    document.getElementById('btn-m-scan-top')?.click()
+  })
+
+  function showApkUpdateBanner(info) {
+    if (!info || !info.hasUpdate) return
+    pendingApkUpdateInfo = info
+    const banner = document.getElementById('m-apk-banner')
+    const title = document.getElementById('m-apk-banner-title')
+    const sub = document.getElementById('m-apk-banner-sub')
+    const statusText = document.getElementById('m-apk-status-text')
+    const installBtn = document.getElementById('btn-m-apk-install')
+    if (title) title.textContent = `发现新版 QLink v${info.versionName || ''}`
+    if (sub) sub.textContent = info.releaseNotes || '点击一键在线更新安装包'
+    if (banner) banner.style.display = 'flex'
+    if (statusText) statusText.textContent = `发现新版本 v${info.versionName || ''}（${formatBytes(info.size || 0)}），点击下方一键下载并覆盖安装。`
+    if (installBtn) {
+      installBtn.style.display = 'block'
+      installBtn.textContent = `一键更新 v${info.versionName || ''}`
+    }
+  }
+
+  window.__qlinkApkUpdateFound = function (jsonStr) {
+    try {
+      const info = JSON.parse(jsonStr || '{}')
+      if (info && info.hasUpdate) showApkUpdateBanner(info)
+    } catch {}
+  }
+
+  window.__qlinkApkProgress = function (jsonStr) {
+    try {
+      const ev = JSON.parse(jsonStr || '{}')
+      const wrap = document.getElementById('m-apk-progress-wrap')
+      const txt = document.getElementById('m-apk-progress-text')
+      const fill = document.getElementById('m-apk-progress-fill')
+      if (!wrap || !txt || !fill) return
+      wrap.style.display = 'block'
+      const pct = Math.max(0, Math.min(100, Number(ev.pct || 0)))
+      fill.style.width = `${pct}%`
+      txt.textContent = ev.message || `正在下载更新 (${pct}%)...`
+    } catch {}
+  }
+
+  async function triggerCheckApkUpdate(manual = true) {
+    const statusEl = document.getElementById('m-apk-status-text')
+    const checkBtn = document.getElementById('btn-m-apk-check')
+    if (!isNativeApp() || !window.QLinkBridge || typeof window.QLinkBridge.checkApkUpdate !== 'function') {
+      if (manual) showToast('请在 Android 手机端 QLink App 内检查应用更新')
+      return
+    }
+    if (manual && checkBtn) {
+      checkBtn.disabled = true
+      checkBtn.textContent = '检查中...'
+    }
+    try {
+      const res = await callNative('checkApkUpdate', [Boolean(manual)], 20000)
+      if (res && res.hasUpdate) {
+        showApkUpdateBanner(res)
+        if (manual) showToast(`发现新版 v${res.versionName}，可一键更新`)
+      } else if (res && res.ok) {
+        if (!res.throttled && statusEl) {
+          statusEl.textContent = `当前已是最新版本 v${res.currentVersion || '4.0.0'}`
+        }
+        if (manual) showToast('当前已是最新版本')
+      } else if (manual) {
+        if (statusEl) statusEl.textContent = res?.error || '检查更新失败，请稍后重试'
+        showToast(res?.error || '检查更新失败')
+      }
+    } catch (err) {
+      if (manual) showToast(err.message || '检查更新超时')
+    } finally {
+      if (manual && checkBtn) {
+        checkBtn.disabled = false
+        checkBtn.textContent = '检查更新'
+      }
+    }
+  }
+
+  async function triggerDownloadAndInstallApk() {
+    if (!isNativeApp() || !window.QLinkBridge || typeof window.QLinkBridge.downloadAndInstallApk !== 'function') {
+      return showToast('当前环境不支持应用内安装')
+    }
+    const installBtn = document.getElementById('btn-m-apk-install')
+    const bannerBtn = document.getElementById('btn-m-apk-banner-update')
+    if (installBtn) { installBtn.disabled = true; installBtn.textContent = '下载中...' }
+    if (bannerBtn) { bannerBtn.disabled = true; bannerBtn.textContent = '下载中...' }
+    try {
+      const res = await callNative('downloadAndInstallApk', [], 300000)
+      if (res && res.ok) {
+        showToast(res.message || '安装包校验通过，正在拉起系统安装...', 4500)
+      } else {
+        showToast(res?.error || '下载或校验失败，请重试', 4500)
+      }
+    } catch (err) {
+      showToast(err.message || '下载更新失败')
+    } finally {
+      if (installBtn) { installBtn.disabled = false; installBtn.textContent = `一键更新 v${pendingApkUpdateInfo?.versionName || ''}` }
+      if (bannerBtn) { bannerBtn.disabled = false; bannerBtn.textContent = '一键更新' }
+    }
+  }
+
+  document.getElementById('btn-m-apk-check')?.addEventListener('click', () => triggerCheckApkUpdate(true))
+  document.getElementById('btn-m-apk-install')?.addEventListener('click', () => triggerDownloadAndInstallApk())
+  document.getElementById('btn-m-apk-banner-update')?.addEventListener('click', () => {
+    document.querySelector('[data-mtab="settings"]')?.click()
+    triggerDownloadAndInstallApk()
+  })
+  document.getElementById('btn-m-apk-banner-dismiss')?.addEventListener('click', () => {
+    const b = document.getElementById('m-apk-banner')
+    if (b) b.style.display = 'none'
+  })
+
+  function hydrateAppVersionTag() {
+    const tag = document.getElementById('m-app-version-tag')
+    if (!tag) return
+    try {
+      if (window.QLinkBridge && typeof window.QLinkBridge.getAppVersionInfo === 'function') {
+        const info = JSON.parse(window.QLinkBridge.getAppVersionInfo() || '{}')
+        if (info.versionName) {
+          tag.textContent = `v${info.versionName} (${info.versionCode || 1})`
+        }
+      }
+    } catch {}
+  }
+
   // Boot
   initConfigAndToken()
+  initOverlaySettingsUi()
+  renderBoundHostsSettings()
+  hydrateAppVersionTag()
   if (autoClipChk) autoClipChk.checked = autoClipEnabled
   refreshSnapshot()
+  setTimeout(() => triggerCheckApkUpdate(false), 3500)
   setInterval(() => refreshSnapshot(true), 12000)
   // Auto pull PC clipboard to phone every 2.5s when foregrounded & online
   setInterval(() => {

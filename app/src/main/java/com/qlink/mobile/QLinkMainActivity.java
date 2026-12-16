@@ -80,8 +80,10 @@ public class QLinkMainActivity extends AppCompatActivity {
     private WebView webView;
     private WebViewAssetLoader assetLoader;
     private HotUpdateManager hotUpdateManager;
+    private ApkUpdater apkUpdater;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable hotUpdateWatchdogRunnable = null;
 
     private volatile boolean appReadySignaled = false;
     private boolean loadedFromHotUpdate = false;
@@ -188,6 +190,8 @@ public class QLinkMainActivity extends AppCompatActivity {
         getWindow().setNavigationBarColor(Color.parseColor("#090d16"));
 
         hotUpdateManager = new HotUpdateManager(this);
+        apkUpdater = new ApkUpdater(this);
+        executor.execute(() -> apkUpdater.cleanupOldApks());
 
         // 同时挂载热更新目录 (/active/) 与 APK 内置兜底目录 (/assets/)
         WebViewAssetLoader.Builder loaderBuilder = new WebViewAssetLoader.Builder()
@@ -255,6 +259,9 @@ public class QLinkMainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (apkUpdater != null) {
+            apkUpdater.resumePendingInstallIfPermitted(this);
+        }
         mainHandler.postDelayed(() -> checkAndEmitPhoneClipboard(true), 350);
     }
 
@@ -306,7 +313,15 @@ public class QLinkMainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
+    private void cancelHotUpdateWatchdog() {
+        if (hotUpdateWatchdogRunnable != null) {
+            mainHandler.removeCallbacks(hotUpdateWatchdogRunnable);
+            hotUpdateWatchdogRunnable = null;
+        }
+    }
+
     private void loadInitialBundle() {
+        cancelHotUpdateWatchdog();
         appReadySignaled = false;
         loadedFromHotUpdate = hotUpdateManager.hasActiveBundle();
         String url = loadedFromHotUpdate
@@ -315,15 +330,32 @@ public class QLinkMainActivity extends AppCompatActivity {
         webView.loadUrl(url);
 
         if (loadedFromHotUpdate) {
-            // 5 秒启动看门狗：热更新包若异常白屏则自动回滚到内置包
-            mainHandler.postDelayed(() -> {
-                if (!appReadySignaled && !isFinishing()) {
+            // 5 秒启动看门狗：热更新包若异常白屏则自动回滚到内置包（可取消，防止重复触发泄漏）
+            hotUpdateWatchdogRunnable = () -> {
+                hotUpdateWatchdogRunnable = null;
+                if (!appReadySignaled && !isFinishing() && !isDestroyed()) {
                     hotUpdateManager.rollbackToBuiltin();
                     Toast.makeText(this, "热更新包异常，已自动回滚到内置版本", Toast.LENGTH_SHORT).show();
-                    webView.loadUrl(ASSET_ORIGIN + "/assets/mobile/index.html");
+                    if (webView != null) {
+                        webView.loadUrl(ASSET_ORIGIN + "/assets/mobile/index.html");
+                    }
                 }
-            }, 5000);
+            };
+            mainHandler.postDelayed(hotUpdateWatchdogRunnable, 5000);
         }
+    }
+
+    private void emitApkProgress(int pct, String message) {
+        mainHandler.post(() -> {
+            if (webView == null) return;
+            try {
+                JSONObject ev = new JSONObject();
+                ev.put("pct", pct);
+                ev.put("message", message == null ? "" : message);
+                String js = "window.__qlinkApkProgress && window.__qlinkApkProgress(" + JSONObject.quote(ev.toString()) + ");";
+                webView.evaluateJavascript(js, null);
+            } catch (Exception ignored) {}
+        });
     }
 
     private void invokeJsCallback(final String cbId, final String jsonPayload) {
@@ -523,6 +555,8 @@ public class QLinkMainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        cancelHotUpdateWatchdog();
+        mainHandler.removeCallbacksAndMessages(null);
         try {
             if (clipboardManager != null) {
                 clipboardManager.removePrimaryClipChangedListener(clipChangedListener);
@@ -549,11 +583,59 @@ public class QLinkMainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void notifyAppReady() {
             appReadySignaled = true;
+            mainHandler.post(QLinkMainActivity.this::cancelHotUpdateWatchdog);
         }
 
         @JavascriptInterface
         public void notifyReady() {
             appReadySignaled = true;
+            mainHandler.post(QLinkMainActivity.this::cancelHotUpdateWatchdog);
+        }
+
+        @JavascriptInterface
+        public String getOverlaySettings() {
+            JSONObject obj = new JSONObject();
+            try {
+                boolean enabled = prefs().getBoolean("qlink_hud_enabled", false);
+                boolean topRight = prefs().getBoolean("qlink_hud_top_right", true);
+                obj.put("enabled", enabled);
+                obj.put("corner", topRight ? "top-right" : "top-left");
+            } catch (Exception ignored) {}
+            return obj.toString();
+        }
+
+        @JavascriptInterface
+        public void setOverlaySettings(boolean enabled, String corner) {
+            boolean topRight = !"top-left".equals(corner);
+            prefs().edit()
+                    .putBoolean("qlink_hud_enabled", enabled)
+                    .putBoolean("qlink_hud_top_right", topRight)
+                    .apply();
+        }
+
+        @JavascriptInterface
+        public String getAppVersionInfo() {
+            return apkUpdater != null ? apkUpdater.getVersionInfoJson().toString() : "{}";
+        }
+
+        @JavascriptInterface
+        public void checkApkUpdate(String callbackId, boolean manual) {
+            executor.execute(() -> {
+                JSONObject res = apkUpdater != null
+                        ? apkUpdater.checkForUpdate(manual)
+                        : new JSONObject();
+                invokeJsCallback(callbackId, res.toString());
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallApk(String callbackId) {
+            executor.execute(() -> {
+                JSONObject res = apkUpdater != null
+                        ? apkUpdater.downloadAndPrepareInstall(QLinkMainActivity.this, QLinkMainActivity.this::emitApkProgress)
+                        : new JSONObject();
+                invokeJsCallback(callbackId, res.toString());
+            });
         }
 
         @JavascriptInterface

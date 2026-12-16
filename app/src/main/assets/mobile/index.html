@@ -23,6 +23,18 @@
       </div>
     </header>
 
+    <!-- Top Minimal APK Update Banner -->
+    <div class="m-apk-banner" id="m-apk-banner" style="display:none;">
+      <div class="m-apk-banner-info">
+        <strong id="m-apk-banner-title">发现新版 QLink</strong>
+        <span id="m-apk-banner-sub">点击一键在线更新</span>
+      </div>
+      <div class="m-apk-banner-actions">
+        <button class="m-btn m-btn-primary m-btn-xs" id="btn-m-apk-banner-update">一键更新</button>
+        <button class="m-chip-btn" id="btn-m-apk-banner-dismiss">✕</button>
+      </div>
+    </div>
+
     <!-- Token pairing prompt (shown when unbound) -->
     <section class="m-card m-auth-card" id="m-auth-panel" style="display:none;">
       <div class="m-card-title">🔐 绑定电脑端 QLink</div>
@@ -134,21 +146,74 @@
           </details>
         </div>
       </section>
+
+      <!-- TAB 4: SETTINGS (OVERLAY / BOUND HOSTS / IN-APP APK UPDATE) -->
+      <section class="m-tab" id="mtab-settings">
+        <div class="m-card">
+          <div class="m-card-title">📊 串流性能监控浮窗</div>
+          <div class="m-auto-clip-row" style="margin-top:10px;">
+            <div>
+              <div style="font-size:14px; font-weight:700;">串流时默认开启实时性能浮窗</div>
+              <div style="font-size:12px; color:var(--muted); margin-top:3px;">
+                原生零损耗显示解码帧率、丢帧率、网络延迟与解码耗时；串流中也可在菜单随时开关与切换位置
+              </div>
+            </div>
+            <input type="checkbox" id="chk-m-overlay-enabled" class="m-switch" />
+          </div>
+          <div class="m-setting-row" style="margin-top:12px;">
+            <span class="m-field-label" style="margin:0;">浮窗默认位置</span>
+            <select id="sel-m-overlay-corner" class="m-select" style="width:auto; min-width:128px;">
+              <option value="top-right">右上角（推荐）</option>
+              <option value="top-left">左上角</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="m-card" style="margin-top:14px;">
+          <div class="m-card-head">
+            <div class="m-card-title">🖥 已绑定电脑管理</div>
+            <button class="m-chip-btn" id="btn-m-settings-scan">+ 扫码添加</button>
+          </div>
+          <div id="m-bound-hosts-list" class="m-bound-list">
+            <div class="m-empty-sm">暂无已绑定电脑</div>
+          </div>
+        </div>
+
+        <div class="m-card" style="margin-top:14px;">
+          <div class="m-card-head">
+            <div class="m-card-title">🚀 应用在线更新</div>
+            <span class="m-version-tag" id="m-app-version-tag">v4.0.0</span>
+          </div>
+          <p class="m-hint" id="m-apk-status-text">支持 App 内自动检测、镜像加速下载、SHA-256 校验与一键覆盖安装。</p>
+          <div class="m-progress-wrap" id="m-apk-progress-wrap" style="display:none;">
+            <div class="m-progress-label" id="m-apk-progress-text">正在下载安装包...</div>
+            <div class="m-progress-bar"><div class="m-progress-fill" id="m-apk-progress-fill"></div></div>
+          </div>
+          <div style="display:flex; gap:8px; margin-top:12px;">
+            <button class="m-btn m-btn-secondary" id="btn-m-apk-check" style="flex:1;">检查更新</button>
+            <button class="m-btn m-btn-primary" id="btn-m-apk-install" style="flex:1; display:none;">立即下载更新</button>
+          </div>
+        </div>
+      </section>
     </main>
 
-    <!-- Bottom Tab Bar -->
-    <nav class="m-tabbar">
+    <!-- Bottom Tab Bar (4 Tabs) -->
+    <nav class="m-tabbar m-tabbar-4">
       <button class="m-tab-btn active" data-mtab="devices">
         <span class="m-tab-ico">🖥</span>
-        <span>设备与开机</span>
+        <span>设备</span>
       </button>
       <button class="m-tab-btn" data-mtab="files">
         <span class="m-tab-ico">📁</span>
-        <span>文件互传</span>
+        <span>文件</span>
       </button>
       <button class="m-tab-btn" data-mtab="clipboard">
         <span class="m-tab-ico">📋</span>
         <span>剪贴板</span>
+      </button>
+      <button class="m-tab-btn" data-mtab="settings">
+        <span class="m-tab-ico">⚙️</span>
+        <span>设置</span>
       </button>
     </nav>
   </div>

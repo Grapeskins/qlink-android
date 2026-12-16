@@ -653,3 +653,98 @@ html, body {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
+
+
+/* v4.0 4-Tab Bar, Settings Tab & Top Minimal APK Update Banner */
+.m-tabbar-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+.m-apk-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(14, 165, 233, 0.14));
+  border-bottom: 1px solid rgba(59, 130, 246, 0.35);
+}
+.m-apk-banner-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.m-apk-banner-info strong {
+  font-size: 13px;
+  color: #f8fafc;
+}
+.m-apk-banner-info span {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-apk-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.m-btn-xs {
+  padding: 6px 12px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.m-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.m-bound-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.m-bound-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0b1220;
+  border: 1px solid var(--border);
+}
+.m-bound-item.active {
+  border-color: var(--primary);
+  background: rgba(59, 130, 246, 0.1);
+}
+.m-bound-meta {
+  min-width: 0;
+  flex: 1;
+}
+.m-bound-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.m-bound-url {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-family: Consolas, monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-version-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 999px;
+  padding: 2px 9px;
+}

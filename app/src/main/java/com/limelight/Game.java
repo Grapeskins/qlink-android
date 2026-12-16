@@ -631,20 +631,26 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             }
         }
 
-        // Check if the user has enabled performance stats overlay
+        // Check if the user has enabled performance stats overlay (sync with QLink mobile settings)
+        SharedPreferences qlinkSp = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE);
+        if (qlinkSp.contains("qlink_hud_enabled")) {
+            prefConfig.enablePerfOverlay = qlinkSp.getBoolean("qlink_hud_enabled", prefConfig.enablePerfOverlay);
+        }
         applyPerformanceOverlayCorner();
         if (performanceOverlayBig != null) {
             performanceOverlayBig.setOnClickListener(v -> toggleHUDCorner());
+        }
+        if (performanceOverlayLite != null) {
+            if (prefConfig.enablePerfOverlayLiteDialog) {
+                performanceOverlayLite.setOnClickListener(v -> showGameMenu(null));
+            } else {
+                performanceOverlayLite.setOnClickListener(v -> toggleHUDCorner());
+            }
         }
         if (prefConfig.enablePerfOverlay) {
             performanceOverlayView.setVisibility(View.VISIBLE);
             if (prefConfig.enablePerfOverlayLite) {
                 performanceOverlayLite.setVisibility(View.VISIBLE);
-                if(prefConfig.enablePerfOverlayLiteDialog){
-                    performanceOverlayLite.setOnClickListener(v -> showGameMenu(null));
-                } else {
-                    performanceOverlayLite.setOnClickListener(v -> toggleHUDCorner());
-                }
             } else {
                 performanceOverlayBig.setVisibility(View.VISIBLE);
             }
@@ -4215,7 +4221,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void applyPerformanceOverlayCorner() {
-        boolean topRight = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE).getBoolean("qlink_hud_top_right", false);
+        // Default to top-right so it never collides with top-left floating menu button
+        boolean topRight = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE).getBoolean("qlink_hud_top_right", true);
         int hGravity = topRight ? Gravity.END : Gravity.START;
         int marginPx = (int) (10 * getResources().getDisplayMetrics().density);
         if (performanceOverlayBig != null && performanceOverlayBig.getLayoutParams() instanceof LinearLayout.LayoutParams) {
@@ -4237,7 +4244,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     public void toggleHUDCorner() {
         SharedPreferences sp = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE);
-        boolean next = !sp.getBoolean("qlink_hud_top_right", false);
+        boolean next = !sp.getBoolean("qlink_hud_top_right", true);
         sp.edit().putBoolean("qlink_hud_top_right", next).apply();
         applyPerformanceOverlayCorner();
         Toast.makeText(this, next ? "状态浮窗已移至右上角" : "状态浮窗已移至左上角", Toast.LENGTH_SHORT).show();
@@ -4245,6 +4252,10 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     public void toggleHUD() {
         prefConfig.enablePerfOverlay = !prefConfig.enablePerfOverlay;
+        getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE)
+                .edit()
+                .putBoolean("qlink_hud_enabled", prefConfig.enablePerfOverlay)
+                .apply();
         if (prefConfig.enablePerfOverlay) {
             applyPerformanceOverlayCorner();
             performanceOverlayView.setVisibility(View.VISIBLE);

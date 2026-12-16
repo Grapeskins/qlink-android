@@ -26,10 +26,11 @@ import okhttp3.Response;
  */
 public final class HotUpdateManager {
     // 每次 APK 内置前端有重要升级时递增，防止连接未升级的旧版 PC 时被旧前端热更新倒灌覆盖
-    private static final int BUILTIN_BUNDLE_REVISION = 2;
+    private static final int BUILTIN_BUNDLE_REVISION = 3;
 
     private final File activeDir;
     private final File stagingDir;
+    private final File backupDir;
     private final File versionFile;
     private final File apkVersionFile;
     private final long currentApkVersionCode;
@@ -38,9 +39,19 @@ public final class HotUpdateManager {
         File base = context.getFilesDir();
         this.activeDir = new File(base, "web_active");
         this.stagingDir = new File(base, "web_staging");
+        this.backupDir = new File(base, "web_backup");
         this.versionFile = new File(base, "web_active_version.txt");
         this.apkVersionFile = new File(base, "web_active_apk_code.txt");
         this.currentApkVersionCode = resolveApkVersionCode(context);
+
+        // 崩溃恢复：若上次原子切换中途断电导致 activeDir 缺失但 backupDir 完整，自动恢复 backupDir
+        if (!hasActiveBundle() && new File(backupDir, "index.html").isFile()) {
+            deleteRecursive(activeDir);
+            //noinspection ResultOfMethodCallIgnored
+            backupDir.renameTo(activeDir);
+        } else {
+            deleteRecursive(backupDir);
+        }
 
         // 若 APK 升级到了新版本，自动清理旧版热更新包，避免旧 PC 的缓存界面覆盖新版 APK 内置界面
         if (hasActiveBundle()) {
@@ -194,10 +205,21 @@ public final class HotUpdateManager {
                 throw new IllegalStateException("热更新包缺少 index.html");
             }
 
-            deleteRecursive(activeDir);
+            // 原子目录切换：先将旧 activeDir 备份到 backupDir，再把 stagingDir 切换到 activeDir；失败则回滚
+            deleteRecursive(backupDir);
+            boolean hadActive = activeDir.exists();
+            if (hadActive && !activeDir.renameTo(backupDir)) {
+                throw new IllegalStateException("备份旧热更新目录失败");
+            }
             if (!stagingDir.renameTo(activeDir)) {
+                // 回滚恢复旧目录，确保绝不白屏
+                if (hadActive && backupDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    backupDir.renameTo(activeDir);
+                }
                 throw new IllegalStateException("切换热更新目录失败");
             }
+            deleteRecursive(backupDir);
             writeLocalVersion(remoteBundleHash);
             writeTextFile(apkVersionFile, String.valueOf(currentApkVersionCode));
 

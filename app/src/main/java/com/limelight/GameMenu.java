@@ -249,6 +249,7 @@ public class GameMenu implements Game.GameMenuCallbacks {
         }
         
         options.add(new MenuOption(getString(R.string.game_menu_toggle_hud), true, game::toggleHUD));
+        options.add(new MenuOption("切换浮窗位置（左上 / 右上）", true, game::toggleHUDCorner));
         options.add(new MenuOption(getString(R.string.game_menu_toggle_floating_button), true, game::toggleFloatingButtonVisibility));
         options.add(new MenuOption(getString(R.string.game_menu_toggle_keyboard_model), true, game::toggleKeyboardController));
         if (!game.isOnExternalDisplay()) {

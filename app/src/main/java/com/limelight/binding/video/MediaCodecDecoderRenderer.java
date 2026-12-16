@@ -1876,7 +1876,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     sb.append(context.getString(R.string.perf_overlay_dectime, decodeTimeMs));
                 }
                 String fullLog = sb.toString();
-                if(prefs.enablePerfOverlay) {
+                if(prefs.enablePerfOverlay && perfListener != null) {
                     perfListener.onPerfUpdate(fullLog);
                 }
                 // Best latency is only met at requested highest fps, rest can be ignored

@@ -78,6 +78,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
     private ComputerDetails.AddressTuple pendingPairingAddress;
     private String pendingPairingPin, pendingPairingPassphrase;
+    private volatile String pendingQLinkTargetHost = null;
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         public void onServiceConnected(ComponentName className, IBinder binder) {
             final ComputerManagerService.ComputerManagerBinder localBinder =
@@ -98,6 +99,19 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
                     // Force a keypair to be generated early to avoid discovery delays
                     new AndroidCryptoProvider(PcView.this).getClientCertificate();
+
+                    // QLink direct-connect: if launched with qlink_target_host, ensure the host is added to CMS
+                    String targetHost = pendingQLinkTargetHost;
+                    if (targetHost != null && !targetHost.trim().isEmpty()) {
+                        try {
+                            String cleanHost = targetHost.trim().replaceFirst("^https?://", "").split("/")[0].split(":")[0];
+                            if (!cleanHost.isEmpty()) {
+                                ComputerDetails details = new ComputerDetails();
+                                details.manualAddress = new ComputerDetails.AddressTuple(cleanHost, NvHTTP.DEFAULT_HTTP_PORT);
+                                localBinder.addComputerBlocking(details);
+                            }
+                        } catch (Exception ignored) {}
+                    }
                 }
             }.start();
         }
@@ -269,6 +283,11 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
     private void completeOnCreate() {
         completeOnCreateCalled = true;
+
+        String targetHost = getIntent() != null ? getIntent().getStringExtra("qlink_target_host") : null;
+        if (targetHost != null && !targetHost.trim().isEmpty()) {
+            pendingQLinkTargetHost = targetHost.trim();
+        }
 
         shortcutHelper = new ShortcutHelper(this);
 
@@ -880,6 +899,34 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
 
         // Notify the view that the data has changed
         pcGridAdapter.notifyDataSetChanged();
+
+        // QLink direct-connect: auto-open matched online target host once discovered
+        String targetHost = pendingQLinkTargetHost;
+        if (targetHost != null && !targetHost.isEmpty() && details.state == ComputerDetails.State.ONLINE) {
+            if (matchesQLinkHost(details, targetHost)) {
+                pendingQLinkTargetHost = null;
+                if (details.pairState == PairState.PAIRED) {
+                    doAppList(details, false, false);
+                } else {
+                    doPair(details, null, null);
+                }
+            }
+        }
+    }
+
+    private static boolean matchesQLinkHost(ComputerDetails details, String targetHost) {
+        if (details == null || targetHost == null) return false;
+        String clean = targetHost.trim().replaceFirst("^https?://", "").split("/")[0].split(":")[0];
+        if (clean.isEmpty()) return false;
+        ComputerDetails.AddressTuple[] addrs = new ComputerDetails.AddressTuple[]{
+                details.activeAddress, details.localAddress, details.remoteAddress, details.manualAddress, details.ipv6Address
+        };
+        for (ComputerDetails.AddressTuple a : addrs) {
+            if (a != null && a.address != null && clean.equalsIgnoreCase(a.address.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
