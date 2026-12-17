@@ -68,12 +68,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq protobuf-compiler cmake ninja-build clang
-          rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked || true
           mkdir -p "$RUNNER_TEMP/easytier-src"
           git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git "$RUNNER_TEMP/easytier-src"
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
           cd "$RUNNER_TEMP/easytier-src"
+          rustup target add aarch64-linux-android
+          rustup show
           cargo ndk -t arm64-v8a --platform 24 build --release -p easytier-ffi
           SO_PATH=$(find target/aarch64-linux-android/release -name "libeasytier_ffi.so" | head -n 1)
           if [ -z "$SO_PATH" ] || [ ! -s "$SO_PATH" ]; then
