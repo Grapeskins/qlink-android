@@ -68,6 +68,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
     private boolean suspendGridUpdates;
     private boolean inForeground;
     private boolean showHiddenApps;
+    private boolean qlinkAutoLaunchDesktop = false;
     private HashSet<Integer> hiddenAppIds = new HashSet<>();
 
     private PreferenceConfiguration prefConfig;
@@ -319,6 +320,7 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
         showHiddenApps = getIntent().getBooleanExtra(SHOW_HIDDEN_APPS_EXTRA, false);
         uuidString = getIntent().getStringExtra(UUID_EXTRA);
+        qlinkAutoLaunchDesktop = getIntent().getBooleanExtra("qlink_auto_launch_desktop", false);
 
         SharedPreferences hiddenAppsPrefs = getSharedPreferences(HIDDEN_APPS_PREF_FILENAME, MODE_PRIVATE);
         for (String hiddenAppIdStr : hiddenAppsPrefs.getStringSet(uuidString, new HashSet<String>())) {
@@ -729,6 +731,23 @@ public class AppView extends AppCompatActivity implements AdapterFragmentCallbac
 
                 if (updated) {
                     appGridAdapter.notifyDataSetChanged();
+                }
+
+                // QLink 1-tap direct desktop launch: skip AppView grid and jump straight into Desktop stream
+                if (qlinkAutoLaunchDesktop && computer != null && managerBinder != null && appList != null && !appList.isEmpty()) {
+                    qlinkAutoLaunchDesktop = false;
+                    NvApp targetApp = null;
+                    for (NvApp app : appList) {
+                        String n = app.getAppName() != null ? app.getAppName().toLowerCase() : "";
+                        if (n.equals("desktop") || n.contains("desktop") || n.contains("桌面")) {
+                            targetApp = app;
+                            break;
+                        }
+                    }
+                    if (targetApp == null) {
+                        targetApp = appList.get(0);
+                    }
+                    ServerHelper.doStart(AppView.this, targetApp, computer, managerBinder, prefConfig.useVirtualDisplay);
                 }
             }
         });

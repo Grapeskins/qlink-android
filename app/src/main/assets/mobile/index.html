@@ -47,11 +47,22 @@
     <main class="m-main">
       <!-- TAB 1: DEVICES & POWER -->
       <section class="m-tab active" id="mtab-devices">
+        <!-- Built-in EasyTier Zero-Config Cross-Network Mesh Bar (Native APK) -->
+        <div class="m-mesh-bar" id="m-mesh-bar" style="display:none;">
+          <div class="m-mesh-info">
+            <div class="m-mesh-title">
+              <span class="m-mesh-dot" id="m-mesh-dot"></span>
+              <strong id="m-mesh-title">跨网直连引擎（免路由器设置）</strong>
+            </div>
+            <div class="m-mesh-sub" id="m-mesh-sub">开启后可在 4G/5G 或任意 Wi-Fi 下直连家里与公司全部电脑</div>
+          </div>
+          <button class="m-btn m-btn-primary m-btn-xs" id="btn-m-mesh-toggle">一键开启</button>
+        </div>
         <!-- Offline helper banner -->
         <div class="m-offline-banner" id="m-offline-banner" style="display:none;">
-          <div class="m-offline-title">⚠️ 当前连不上已绑定的电脑</div>
+          <div class="m-offline-title">⚠️ 当前暂未连上电脑</div>
           <div class="m-offline-desc" id="m-offline-desc">
-            如果你在外面用 4G/5G，请先在家里电脑「设置 → 手机端扫码连接」点一次「一键开通 4G/5G 外网直连」；如果连上了同 Wi-Fi 或想换绑另一台电脑，点下方重新扫码即可。
+            点上方「一键开启」跨网直连引擎，即可在 4G/5G 或任意 Wi-Fi 下免路由器直连家里与公司全部电脑；也可以点下方重试或重新扫码。
           </div>
           <div class="m-offline-actions">
             <button class="m-btn m-btn-primary" id="btn-m-offline-scan" style="flex:1; padding:9px 12px; font-size:13px;">📷 重新扫码 / 切换电脑</button>

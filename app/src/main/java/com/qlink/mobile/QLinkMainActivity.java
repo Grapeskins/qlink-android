@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -90,6 +91,8 @@ public class QLinkMainActivity extends AppCompatActivity {
     private String pendingScanCallbackId = null;
     private ValueCallback<Uri[]> pendingFileCallback = null;
     private PendingNativeUpload pendingNativeUpload = null;
+    private String pendingVpnCallbackId = null;
+    private String pendingVpnConfigJson = null;
     private volatile long ignoreClipUntil = 0L;
     private volatile String lastEmittedClipText = "";
     private volatile boolean clipBaselineCaptured = false;
@@ -113,6 +116,27 @@ public class QLinkMainActivity extends AppCompatActivity {
             this.deviceId = deviceId;
         }
     }
+
+    private final ActivityResultLauncher<Intent> vpnPermissionLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                String cbId = pendingVpnCallbackId;
+                String cfgJson = pendingVpnConfigJson;
+                pendingVpnCallbackId = null;
+                pendingVpnConfigJson = null;
+                if (result.getResultCode() == RESULT_OK) {
+                    actuallyStartEasyTierVpn(cbId, cfgJson);
+                } else if (cbId != null) {
+                    JSONObject res = new JSONObject();
+                    try {
+                        res.put("ok", false);
+                        res.put("canceled", true);
+                        res.put("error", "需要授予一次性 VPN 通道权限才能跨网直连所有电脑");
+                    } catch (Exception ignored) {}
+                    invokeJsCallback(cbId, res.toString());
+                }
+            }
+    );
 
     private final ActivityResultLauncher<ScanOptions> qrLauncher = registerForActivityResult(
             new ScanContract(),
@@ -535,11 +559,12 @@ public class QLinkMainActivity extends AppCompatActivity {
             Intent intent = new Intent(QLinkMainActivity.this, PcView.class);
             if (!host.isEmpty()) {
                 intent.putExtra("qlink_target_host", host);
+                intent.putExtra("qlink_auto_launch_desktop", true);
             }
             startActivity(intent);
             if (!host.isEmpty()) {
                 String label = devName.isEmpty() ? host : (devName + " (" + host + ")");
-                Toast.makeText(QLinkMainActivity.this, "已打开串流引擎，目标主机：" + label, Toast.LENGTH_SHORT).show();
+                Toast.makeText(QLinkMainActivity.this, "正在直连远程桌面：" + label, Toast.LENGTH_SHORT).show();
             }
         });
     }
@@ -931,6 +956,118 @@ public class QLinkMainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void launchStream(@NonNull String payloadJson) {
             launchArtemisStream(payloadJson);
+        }
+
+        @JavascriptInterface
+        public String getMeshStatus() {
+            return EasyTierVpnService.getStatusJson().toString();
+        }
+
+        @JavascriptInterface
+        public void startMeshVpn(String callbackId, String configJson) {
+            mainHandler.post(() -> {
+                if (!EasyTierNative.isAvailable()) {
+                    JSONObject err = EasyTierVpnService.getStatusJson();
+                    try {
+                        err.put("ok", false);
+                        err.put("error", "内置跨网直连内核暂不可用: " + EasyTierNative.getLastError());
+                    } catch (Exception ignored) {}
+                    invokeJsCallback(callbackId, err.toString());
+                    return;
+                }
+                Intent prep = VpnService.prepare(QLinkMainActivity.this);
+                if (prep != null) {
+                    pendingVpnCallbackId = callbackId;
+                    pendingVpnConfigJson = configJson;
+                    try {
+                        vpnPermissionLauncher.launch(prep);
+                    } catch (Exception e) {
+                        pendingVpnCallbackId = null;
+                        pendingVpnConfigJson = null;
+                        JSONObject err = new JSONObject();
+                        try {
+                            err.put("ok", false);
+                            err.put("error", "无法弹出 VPN 授权框: " + e.getMessage());
+                        } catch (Exception ignored) {}
+                        invokeJsCallback(callbackId, err.toString());
+                    }
+                } else {
+                    actuallyStartEasyTierVpn(callbackId, configJson);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void stopMeshVpn(String callbackId) {
+            mainHandler.post(() -> {
+                try {
+                    Intent intent = new Intent(QLinkMainActivity.this, EasyTierVpnService.class);
+                    intent.setAction(EasyTierVpnService.ACTION_STOP);
+                    startService(intent);
+                } catch (Exception ignored) {}
+                executor.execute(() -> {
+                    try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                    JSONObject st = EasyTierVpnService.getStatusJson();
+                    try { st.put("ok", true); } catch (Exception ignored) {}
+                    invokeJsCallback(callbackId, st.toString());
+                });
+            });
+        }
+    }
+
+    private void actuallyStartEasyTierVpn(@Nullable String callbackId, @Nullable String configJson) {
+        try {
+            JSONObject cfg = (configJson != null && !configJson.trim().isEmpty())
+                    ? new JSONObject(configJson)
+                    : new JSONObject();
+            String roomName = cfg.optString("roomName", "qlink-room");
+            String roomSecret = cfg.optString("roomSecret", "");
+            org.json.JSONArray peersArr = cfg.optJSONArray("publicPeers");
+            String peersJson = peersArr != null ? peersArr.toString() : "[]";
+            String hostname = "QLink-" + Build.MODEL.replaceAll("[^A-Za-z0-9_-]", "");
+
+            Intent intent = new Intent(this, EasyTierVpnService.class);
+            intent.setAction(EasyTierVpnService.ACTION_START);
+            intent.putExtra(EasyTierVpnService.EXTRA_ROOM_NAME, roomName);
+            intent.putExtra(EasyTierVpnService.EXTRA_ROOM_SECRET, roomSecret);
+            intent.putExtra(EasyTierVpnService.EXTRA_PEERS_JSON, peersJson);
+            intent.putExtra(EasyTierVpnService.EXTRA_HOSTNAME, hostname);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+
+            if (callbackId != null) {
+                executor.execute(() -> {
+                    for (int i = 0; i < 30; i++) {
+                        JSONObject st = EasyTierVpnService.getStatusJson();
+                        if (st.optBoolean("running", false)) {
+                            try { st.put("ok", true); } catch (Exception ignored) {}
+                            invokeJsCallback(callbackId, st.toString());
+                            return;
+                        }
+                        if (!st.optBoolean("connecting", false) && !st.optString("error", "").isEmpty()) {
+                            try { st.put("ok", false); } catch (Exception ignored) {}
+                            invokeJsCallback(callbackId, st.toString());
+                            return;
+                        }
+                        try { Thread.sleep(150); } catch (InterruptedException ignored) { break; }
+                    }
+                    JSONObject st = EasyTierVpnService.getStatusJson();
+                    try { st.put("ok", st.optBoolean("running", false)); } catch (Exception ignored) {}
+                    invokeJsCallback(callbackId, st.toString());
+                });
+            }
+        } catch (Exception e) {
+            if (callbackId != null) {
+                JSONObject err = new JSONObject();
+                try {
+                    err.put("ok", false);
+                    err.put("error", e.getMessage());
+                } catch (Exception ignored) {}
+                invokeJsCallback(callbackId, err.toString());
+            }
         }
     }
 

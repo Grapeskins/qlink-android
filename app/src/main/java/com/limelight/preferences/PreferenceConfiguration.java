@@ -139,7 +139,7 @@ public class PreferenceConfiguration {
 
     private static final String CHECKBOX_ENABLE_COMMIT_TEXT = "checkbox_enable_commit_text";
 
-    static final String DEFAULT_RESOLUTION = "1280x720";
+    static final String DEFAULT_RESOLUTION = "1920x1080";
     static final String DEFAULT_FPS = "60";
     private static final boolean DEFAULT_ENABLE_ULTRA_LOW_LATENCY = false;
     private static final boolean DEFAULT_ENFORCE_DISPLAY_MODE = false;
@@ -147,7 +147,7 @@ public class PreferenceConfiguration {
     private static final String DEFAULT_VIDEO_SCALE_MODE = "fit";
     private static final boolean DEFAULT_AUTO_INVERT_VIDEO_RESOLUTION = true;
     private static final int DEFAULT_RESOLUTION_SCALE_FACTOR = 100;
-    private static final boolean DEFAULT_RESUME_WITHOUT_CONFIRM = false;
+    private static final boolean DEFAULT_RESUME_WITHOUT_CONFIRM = true;
     private static final boolean DEFAULT_SOPS = true;
     private static final boolean DEFAULT_DISABLE_TOASTS = false;
     private static final boolean DEFAULT_HOST_AUDIO = false;
@@ -169,7 +169,7 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_ENABLE_PERF_LOGGING = false;
     private static final boolean DEFAULT_BIND_ALL_USB = false;
     private static final boolean DEFAULT_MOUSE_EMULATION = true;
-    private static final boolean DEFAULT_REMEMBER_MOUSE_MODE = false;
+    private static final boolean DEFAULT_REMEMBER_MOUSE_MODE = true;
     private static final String DEFAULT_ANALOG_STICK_FOR_SCROLLING = "right";
     private static final boolean DEFAULT_MOUSE_NAV_BUTTONS = false;
     private static final boolean DEFAULT_UNLOCK_FPS = false;
@@ -196,9 +196,9 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_SEND_META_ON_PHYSICAL_BACK = false;
     private static final boolean DEFAULT_RIGHT_ALT_AS_META = false;
     private static final boolean DEFAULT_IGNORE_SYNTH_EVENTS = false;
-    private static final boolean DEFAULT_ENABLE_FLOATING_BUTTON = false;
+    private static final boolean DEFAULT_ENABLE_FLOATING_BUTTON = true;
     private static final boolean DEFAULT_BACK_AS_GUIDE = false;
-    private static final boolean DEFAULT_SMART_CLIPBOARD_SYNC = false;
+    private static final boolean DEFAULT_SMART_CLIPBOARD_SYNC = true;
     private static final boolean DEFAULT_SMART_CLIPBOARD_SYNC_TOAST = true;
     private static final boolean DEFAULT_HIDE_CLIPBOARD_CONTENT = true;
     private static final boolean DEFAULT_ENABLE_STICKY_MODIFIER_KEY_VIRTUAL_KEYBOARD = true;
@@ -894,8 +894,8 @@ private static int getFramePacingValue(Context context) {
         int renderModeInt = Integer.parseInt(renderMode);
         config.renderMode = renderModeInt;
 
-        // Read mouse mode and set touch settings accordingly
-        String mouseMode = prefs.getString("mouse_mode_list", "0");
+        // Read mouse mode and set touch settings accordingly (QLink default: "2" Natural Trackpad)
+        String mouseMode = prefs.getString("mouse_mode_list", "2");
         int mouseModeInt = Integer.parseInt(mouseMode);
         switch (mouseModeInt) {
             case 0: // Multi-touch

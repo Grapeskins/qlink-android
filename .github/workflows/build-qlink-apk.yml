@@ -56,6 +56,35 @@ jobs:
           echo "Detected keystore file: $KS_FILE"
           echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
 
+      - name: Cache EasyTier Android FFI (arm64-v8a v2.6.4)
+        id: cache-easytier
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/jniLibs/arm64-v8a/libeasytier_ffi.so
+          key: easytier-ffi-v2.6.4-arm64-v8a-r1
+
+      - name: Build EasyTier FFI (arm64-v8a) when cache miss
+        if: steps.cache-easytier.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler cmake ninja-build clang
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked || true
+          mkdir -p "$RUNNER_TEMP/easytier-src"
+          git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git "$RUNNER_TEMP/easytier-src"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          cd "$RUNNER_TEMP/easytier-src"
+          cargo ndk -t arm64-v8a --platform 24 build --release -p easytier-ffi
+          SO_PATH=$(find target/aarch64-linux-android/release -name "libeasytier_ffi.so" | head -n 1)
+          if [ -z "$SO_PATH" ] || [ ! -s "$SO_PATH" ]; then
+            echo "ERROR: libeasytier_ffi.so not produced!" >&2
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a"
+          cp "$SO_PATH" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libeasytier_ffi.so"
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libeasytier_ffi.so"
+          nm -D "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libeasytier_ffi.so" | grep -E "run_network_instance|retain_network_instance|set_tun_fd" || true
+
       - name: Cache Gradle
         uses: actions/cache@v4
         with:
@@ -96,7 +125,7 @@ jobs:
             "size": ${APK_SIZE},
             "sha256": "${APK_SHA256}",
             "downloadUrl": "${DOWNLOAD_URL}",
-            "releaseNotes": "QLink v4.0.0：4-Tab 全新控制台、原生实时性能浮窗修复、应用内一键在线更新与底层稳定性加固。"
+            "releaseNotes": "QLink v4.0.0：内置 EasyTier 跨网直连引擎（免路由器配置直连全部电脑）、默认触控板开箱即用、悬浮快捷控制栏（右键/键盘/缩放/旋转/Win快捷键）与一键直达桌面。"
           }
           EOF
           ls -lh release_out/

@@ -79,6 +79,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
     private ComputerDetails.AddressTuple pendingPairingAddress;
     private String pendingPairingPin, pendingPairingPassphrase;
     private volatile String pendingQLinkTargetHost = null;
+    private volatile boolean pendingQLinkAutoLaunchDesktop = false;
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         public void onServiceConnected(ComponentName className, IBinder binder) {
             final ComputerManagerService.ComputerManagerBinder localBinder =
@@ -287,6 +288,7 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
         String targetHost = getIntent() != null ? getIntent().getStringExtra("qlink_target_host") : null;
         if (targetHost != null && !targetHost.trim().isEmpty()) {
             pendingQLinkTargetHost = targetHost.trim();
+            pendingQLinkAutoLaunchDesktop = getIntent().getBooleanExtra("qlink_auto_launch_desktop", false);
         }
 
         shortcutHelper = new ShortcutHelper(this);
@@ -745,6 +747,10 @@ public class PcView extends AppCompatActivity implements AdapterFragmentCallback
         i.putExtra(AppView.UUID_EXTRA, computer.uuid);
         i.putExtra(AppView.NEW_PAIR_EXTRA, newlyPaired);
         i.putExtra(AppView.SHOW_HIDDEN_APPS_EXTRA, showHiddenGames);
+        if (pendingQLinkAutoLaunchDesktop) {
+            pendingQLinkAutoLaunchDesktop = false;
+            i.putExtra("qlink_auto_launch_desktop", true);
+        }
         startActivity(i);
     }
 

@@ -8,11 +8,13 @@
   let nativeConfig = {
     baseUrl: '',
     lanUrl: '',
+    vipUrl: '',
     token: '',
     certSha256: '',
     hostName: '',
     gateways: [],
     activeGatewayId: '',
+    easytierConfig: null,
   }
   let activeBaseUrl = ''
   let lastSnapshot = null
@@ -115,15 +117,17 @@
     if (!g || typeof g !== 'object') return null
     const baseUrl = String(g.baseUrl || '').replace(/\/+$/, '')
     const lanUrl = String(g.lanUrl || '').replace(/\/+$/, '')
+    const vipUrl = String(g.vipUrl || '').replace(/\/+$/, '')
     const token = String(g.token || '').trim()
     const certSha256 = String(g.certSha256 || '').replace(/:/g, '').trim().toLowerCase()
     const hostName = String(g.hostName || '').trim()
-    if (!token && !baseUrl && !lanUrl) return null
-    const id = String(g.id || certSha256 || hostName || baseUrl || lanUrl || `gw_${Date.now()}`).trim()
+    if (!token && !baseUrl && !lanUrl && !vipUrl) return null
+    const id = String(g.id || certSha256 || hostName || baseUrl || lanUrl || vipUrl || `gw_${Date.now()}`).trim()
     return {
       id,
       baseUrl,
       lanUrl,
+      vipUrl,
       token,
       certSha256,
       hostName,
@@ -150,11 +154,12 @@
       nativeConfig.activeGatewayId = norm.id
       nativeConfig.baseUrl = norm.baseUrl
       nativeConfig.lanUrl = norm.lanUrl
+      nativeConfig.vipUrl = norm.vipUrl
       nativeConfig.token = norm.token
       nativeConfig.certSha256 = norm.certSha256
       nativeConfig.hostName = norm.hostName
       mobileToken = norm.token
-      activeBaseUrl = norm.lanUrl || norm.baseUrl || ''
+      activeBaseUrl = norm.lanUrl || norm.vipUrl || norm.baseUrl || ''
     }
     return norm
   }
@@ -176,11 +181,13 @@
     const payload = {
       baseUrl: nativeConfig.baseUrl || '',
       lanUrl: nativeConfig.lanUrl || '',
+      vipUrl: nativeConfig.vipUrl || '',
       token: mobileToken || nativeConfig.token || '',
       certSha256: nativeConfig.certSha256 || '',
       hostName: nativeConfig.hostName || '',
       gateways: list,
       activeGatewayId: nativeConfig.activeGatewayId || list[0]?.id || '',
+      easytierConfig: nativeConfig.easytierConfig || null,
     }
     nativeConfig = payload
     try { localStorage.setItem(STORAGE_TOKEN_KEY, payload.token) } catch {}
@@ -196,20 +203,31 @@
     const text = String(raw || '').trim()
     if (!text) return null
 
-    // 1. qlink://pair?h=...&lan=...&p=...&t=...&fp=...&n=...
+    // 1. qlink://pair?h=...&lan=...&vip=...&p=...&t=...&fp=...&n=...&rn=...&rs=...
     if (/^qlink:\/\/pair/i.test(text)) {
       try {
         const u = new URL(text.replace(/^qlink:\/\//i, 'https://'))
         const h = (u.searchParams.get('h') || '').trim()
         const lan = (u.searchParams.get('lan') || '').trim()
+        const vip = (u.searchParams.get('vip') || '').trim()
         const p = (u.searchParams.get('p') || '47996').trim()
         const t = (u.searchParams.get('t') || '').trim()
         const fp = (u.searchParams.get('fp') || '').replace(/:/g, '').trim().toLowerCase()
         const n = (u.searchParams.get('n') || '').trim()
+        const rn = (u.searchParams.get('rn') || '').trim()
+        const rs = (u.searchParams.get('rs') || '').trim()
         if (!t) return null
-        const baseUrl = h ? `https://${h}:${p}` : (lan ? `https://${lan}:${p}` : '')
+        if (rn && rs) {
+          nativeConfig.easytierConfig = {
+            ...(nativeConfig.easytierConfig || {}),
+            roomName: rn,
+            roomSecret: rs,
+          }
+        }
+        const baseUrl = h ? `https://${h}:${p}` : (lan ? `https://${lan}:${p}` : (vip ? `https://${vip}:${p}` : ''))
         const lanUrl = lan ? `https://${lan}:${p}` : ''
-        return { baseUrl, lanUrl, token: t, certSha256: fp, hostName: n }
+        const vipUrl = vip ? `https://${vip}:${p}` : ''
+        return { baseUrl, lanUrl, vipUrl, token: t, certSha256: fp, hostName: n }
       } catch {
         return null
       }
@@ -266,14 +284,16 @@
     nativeConfig = {
       baseUrl: active?.baseUrl || String(parsed.baseUrl || '').replace(/\/+$/, ''),
       lanUrl: active?.lanUrl || String(parsed.lanUrl || '').replace(/\/+$/, ''),
+      vipUrl: active?.vipUrl || String(parsed.vipUrl || '').replace(/\/+$/, ''),
       token: active?.token || String(parsed.token || '').trim(),
       certSha256: active?.certSha256 || String(parsed.certSha256 || '').replace(/:/g, '').trim().toLowerCase(),
       hostName: active?.hostName || String(parsed.hostName || '').trim(),
       gateways: rawList,
       activeGatewayId: active?.id || '',
+      easytierConfig: parsed.easytierConfig || nativeConfig.easytierConfig || null,
     }
     if (nativeConfig.token) mobileToken = nativeConfig.token
-    activeBaseUrl = nativeConfig.lanUrl || nativeConfig.baseUrl || ''
+    activeBaseUrl = nativeConfig.lanUrl || nativeConfig.vipUrl || nativeConfig.baseUrl || ''
   }
 
   function initConfigAndToken() {
@@ -360,6 +380,7 @@
     for (const gw of gateways) {
       if (gw.id === nativeConfig.activeGatewayId && activeBaseUrl) pushAttempt(gw, activeBaseUrl)
       pushAttempt(gw, gw.lanUrl)
+      pushAttempt(gw, gw.vipUrl)
       pushAttempt(gw, gw.baseUrl)
     }
 
@@ -648,10 +669,114 @@
     renderBootTracker()
   })
 
-  function launchStreamForDevice(deviceId) {
+  function getMeshStatusSafe() {
+    try {
+      if (window.QLinkBridge && typeof window.QLinkBridge.getMeshStatus === 'function') {
+        return JSON.parse(window.QLinkBridge.getMeshStatus() || '{}')
+      }
+    } catch {}
+    return { available: false, running: false, connecting: false, virtualIp: '', roomName: '', error: '' }
+  }
+
+  function refreshMeshStatusUi() {
+    const bar = document.getElementById('m-mesh-bar')
+    if (!bar) return
+    if (!isNativeApp() || !window.QLinkBridge || typeof window.QLinkBridge.getMeshStatus !== 'function') {
+      bar.style.display = 'none'
+      return
+    }
+    const st = getMeshStatusSafe()
+    bar.style.display = 'flex'
+    const titleEl = document.getElementById('m-mesh-title')
+    const subEl = document.getElementById('m-mesh-sub')
+    const btnEl = document.getElementById('btn-m-mesh-toggle')
+    if (st.running) {
+      bar.classList.add('online')
+      if (titleEl) titleEl.textContent = `跨网直连已开启 · ${st.virtualIp || '10.144.x.x'}`
+      if (subEl) subEl.textContent = `房间 ${st.roomName || 'qlink-room'} · 4G/5G/异地免路由器直连全部电脑`
+      if (btnEl) {
+        btnEl.textContent = '断开'
+        btnEl.className = 'm-btn m-btn-secondary m-btn-xs'
+        btnEl.disabled = false
+      }
+    } else if (st.connecting) {
+      bar.classList.remove('online')
+      if (titleEl) titleEl.textContent = '正在建立跨网直连通道...'
+      if (subEl) subEl.textContent = '正在接入加密虚拟内网，请稍候'
+      if (btnEl) {
+        btnEl.textContent = '连接中...'
+        btnEl.disabled = true
+      }
+    } else {
+      bar.classList.remove('online')
+      if (titleEl) titleEl.textContent = '跨网直连引擎（免路由器设置）'
+      if (subEl) {
+        subEl.textContent = st.error
+          ? `上次提示：${st.error}`
+          : '开启后可在 4G/5G 或任意 Wi-Fi 下直连家里与公司全部电脑'
+      }
+      if (btnEl) {
+        btnEl.textContent = '一键开启'
+        btnEl.className = 'm-btn m-btn-primary m-btn-xs'
+        btnEl.disabled = false
+      }
+    }
+  }
+
+  async function ensureMeshVpnRunning(silent = false) {
+    if (!isNativeApp() || !window.QLinkBridge || typeof window.QLinkBridge.startMeshVpn !== 'function') {
+      return { ok: false, running: false }
+    }
+    const cur = getMeshStatusSafe()
+    if (cur.running) return { ok: true, running: true, ...cur }
+    const etCfg = nativeConfig.easytierConfig || lastSnapshot?.easytierConfig
+    if (!etCfg || !etCfg.roomName) {
+      if (!silent) showToast('请先连上任意一台电脑或重新扫码，以自动同步跨网房间密钥', 3600)
+      return { ok: false, running: false }
+    }
+    try {
+      if (!silent) showToast('正在一键开启跨网直连引擎...', 2200)
+      const res = await callNative('startMeshVpn', [JSON.stringify(etCfg)], 15000)
+      refreshMeshStatusUi()
+      if (res && res.ok && res.running) {
+        if (!silent) showToast(`跨网直连已就绪 (${res.virtualIp})`, 2200)
+        return res
+      }
+      if (!silent && res && !res.canceled) {
+        showToast(res.error || '跨网直连启动失败，将尝试局域网直连', 3200)
+      }
+      return res || { ok: false, running: false }
+    } catch (err) {
+      refreshMeshStatusUi()
+      return { ok: false, running: false, error: err.message }
+    }
+  }
+
+  async function launchStreamForDevice(deviceId) {
     const dev = allDevices.find((d) => d.id === deviceId)
     if (!dev) return
-    const targetHost = dev.publicHost || dev.lanIps?.[0] || dev.virtualIp || ''
+
+    let mesh = getMeshStatusSafe()
+    // 优先保证跨网直连：如果目标设备有 10.144.x.x 虚拟内网 IP 且当前是异地/非本地网关，自动一键开启内置 EasyTier VPN
+    if (dev.virtualIp && !mesh.running && mesh.available && (nativeConfig.easytierConfig || lastSnapshot?.easytierConfig)) {
+      const res = await ensureMeshVpnRunning(false)
+      if (res && res.running) {
+        mesh = res
+        // 等待 EasyTier 完成公网中继/P2P 首次握手，避免 Artemis 立刻探测超时
+        await new Promise((r) => setTimeout(r, 1500))
+      }
+    }
+
+    // 选路策略：跨网引擎已运行时优先走 10.144.x.x 虚拟内网 IP（跨网/异地/5G/公司全通），否则回退公网/局域网 IP
+    let targetHost = ''
+    if (mesh.running && dev.virtualIp) {
+      targetHost = dev.virtualIp
+    } else if (dev.isLocal) {
+      targetHost = dev.lanIps?.[0] || dev.publicHost || dev.virtualIp || ''
+    } else {
+      targetHost = dev.publicHost || dev.virtualIp || dev.lanIps?.[0] || ''
+    }
+
     const payload = JSON.stringify({
       deviceId: dev.id,
       name: dev.name,
@@ -662,12 +787,12 @@
     })
     if (window.QLinkBridge && typeof window.QLinkBridge.launchStream === 'function') {
       window.QLinkBridge.launchStream(payload)
-      showToast(`正在拉起 ${dev.name} 120FPS 串流引擎...`)
+      showToast(`正在直连 ${dev.name} (${targetHost})...`)
       return
     }
     if (window.QLinkBridge && typeof window.QLinkBridge.openNativeStream === 'function') {
       window.QLinkBridge.openNativeStream(targetHost || dev.name)
-      showToast(`正在拉起 ${dev.name} 120FPS 串流引擎...`)
+      showToast(`正在直连 ${dev.name} (${targetHost})...`)
       return
     }
     showToast(`请在 Android QLink 一体化 App 中一键串流，或使用 Artemis 连接 ${targetHost || dev.name}`, 4500)
@@ -1215,6 +1340,26 @@
       try {
         localStorage.setItem(STORAGE_SNAP_KEY, JSON.stringify(data))
       } catch {}
+      // 自动同步电脑端的 EasyTier 房间密钥与本机虚拟内网地址，便于手机在 4G/5G 下免路由器直连全部电脑
+      let cfgDirty = false
+      if (data.easytierConfig && data.easytierConfig.roomName) {
+        const nextEt = JSON.stringify(data.easytierConfig)
+        if (JSON.stringify(nativeConfig.easytierConfig || null) !== nextEt) {
+          nativeConfig.easytierConfig = data.easytierConfig
+          cfgDirty = true
+        }
+      }
+      if (data.localDevice?.virtualIp) {
+        const nextVipUrl = `https://${data.localDevice.virtualIp}:47996`
+        if (nativeConfig.vipUrl !== nextVipUrl) {
+          nativeConfig.vipUrl = nextVipUrl
+          const activeGw = (nativeConfig.gateways || []).find((g) => g.id === nativeConfig.activeGatewayId)
+          if (activeGw) activeGw.vipUrl = nextVipUrl
+          cfgDirty = true
+        }
+      }
+      if (cfgDirty) persistConfig()
+      refreshMeshStatusUi()
       const hostLabel = data.localDevice?.name || nativeConfig.hostName || '已连接'
       statusEl.textContent = `已连接 ${hostLabel} · 加密通道`
       hydrateDeviceSelectors()
@@ -1271,6 +1416,27 @@
     const cardScan = document.getElementById('btn-m-scan-qr')
     if (topScan) topScan.style.display = 'inline-flex'
     if (cardScan) cardScan.style.display = 'block'
+    refreshMeshStatusUi()
+    const meshBtn = document.getElementById('btn-m-mesh-toggle')
+    if (meshBtn) {
+      meshBtn.addEventListener('click', async () => {
+        const st = getMeshStatusSafe()
+        if (st.running) {
+          meshBtn.disabled = true
+          meshBtn.textContent = '断开中...'
+          try {
+            await callNative('stopMeshVpn', [], 8000)
+            showToast('已关闭跨网直连通道')
+          } catch {}
+          refreshMeshStatusUi()
+        } else {
+          const res = await ensureMeshVpnRunning(false)
+          if (res && res.running) {
+            setTimeout(() => refreshSnapshot(true), 800)
+          }
+        }
+      })
+    }
   }
 
   // --- v4.0 Settings Tab: Overlay Preferences, Bound Hosts & In-App APK Updater ---

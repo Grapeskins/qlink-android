@@ -300,6 +300,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private boolean onExternelDisplay = false;
     private ImageButton floatingMenuButton;
     private ImageButton overlayToggleButton;
+    private final com.qlink.mobile.QLinkStreamToolbar qlinkStreamToolbar = new com.qlink.mobile.QLinkStreamToolbar();
+    private int currentQLinkMouseMode = 2;
     private float floatingButtonDX, floatingButtonDY;
     private boolean isButtonMoving = false;
     private static final float CLICK_ACTION_THRESHOLD = 5;
@@ -1089,8 +1091,8 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (!isButtonMoving) {
-                            // It's a click event, show menu
-                            showGameMenu(null);
+                            // QLink 商业级快捷远控工具栏
+                            qlinkStreamToolbar.show(Game.this);
                         }
                         isButtonMoving = false;
                         return true;
@@ -1713,6 +1715,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
 
     @Override
     protected void onDestroy() {
+        qlinkStreamToolbar.dismiss();
         super.onDestroy();
 
         instance = null;
@@ -3700,6 +3703,12 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
                 connecting = false;
                 updatePipAutoEnter();
 
+                Toast.makeText(
+                        Game.this,
+                        "已连接！触控板模式：单指滑移光标 · 轻点左键 · 双指轻点右键 · 双指滚动 · 点悬浮球展开工具栏",
+                        Toast.LENGTH_LONG
+                ).show();
+
                 // Hide the mouse cursor now after a short delay.
                 // Doing it before dismissing the spinner seems to be undone
                 // when the spinner gets displayed. On Android Q, even now
@@ -4060,9 +4069,21 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     private void initMouseMode() {
         String[] mouseModes = getResources().getStringArray(R.array.mouse_mode_names);
 
-        String savedMouseModeIndexStr = ProfilesManager.getInstance()
-                .getOverlayingSharedPreferences(this)
-                .getString("mouse_mode_list", "0");
+        SharedPreferences overlayPrefs = ProfilesManager.getInstance()
+                .getOverlayingSharedPreferences(this);
+        SharedPreferences qlinkPrefs = getSharedPreferences("qlink_mobile_prefs", MODE_PRIVATE);
+
+        // One-time migration: old default "0" (Windows raw Multi-Touch) caused "can view, cannot control" on normal PCs.
+        // Switch default to "2" (Natural Trackpad) which works universally on every Windows desktop & UAC screen.
+        if (!qlinkPrefs.getBoolean("qlink_touch_mode_migrated_v2", false)) {
+            String existing = overlayPrefs.getString("mouse_mode_list", null);
+            if (existing == null || "0".equals(existing)) {
+                overlayPrefs.edit().putString("mouse_mode_list", "2").apply();
+            }
+            qlinkPrefs.edit().putBoolean("qlink_touch_mode_migrated_v2", true).apply();
+        }
+
+        String savedMouseModeIndexStr = overlayPrefs.getString("mouse_mode_list", "2");
 
         int savedMouseModeIndex;
         try {
@@ -4179,6 +4200,7 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
     }
 
     private void applyMouseMode(int mode) {
+        currentQLinkMouseMode = mode;
         switch (mode) {
             case 0: // Multi-touch
                 prefConfig.enableMultiTouchScreen = true;
@@ -4240,6 +4262,58 @@ public class Game extends AppCompatActivity implements SurfaceHolder.Callback,
             lp.setMarginEnd(marginPx);
             performanceOverlayLite.setLayoutParams(lp);
         }
+    }
+
+    public String qlinkGetTouchModeLabel() {
+        if (currentQLinkMouseMode == 1 || currentQLinkMouseMode == 5) {
+            return "直点触屏模式";
+        }
+        return "触控板模式";
+    }
+
+    public String qlinkToggleTouchMode() {
+        int nextMode = (currentQLinkMouseMode == 2 || currentQLinkMouseMode == 3) ? 1 : 2;
+        applyMouseMode(nextMode);
+        ProfilesManager.getInstance()
+                .getOverlayingSharedPreferences(this)
+                .edit()
+                .putString("mouse_mode_list", String.valueOf(nextMode))
+                .apply();
+        String label = qlinkGetTouchModeLabel();
+        String tip = (nextMode == 1)
+                ? "已切换：直点触屏模式（点哪里就是鼠标左键点哪里）"
+                : "已切换：触控板模式（单指滑移光标 · 轻点左键 · 双指轻点右键）";
+        Toast.makeText(this, tip, Toast.LENGTH_SHORT).show();
+        return label;
+    }
+
+    public void qlinkSendRightClick() {
+        if (conn == null) return;
+        conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
+        timerHandler.postDelayed(() -> {
+            if (conn != null) {
+                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
+            }
+        }, 55);
+    }
+
+    public void qlinkToggleOrientation() {
+        int cur = getResources().getConfiguration().orientation;
+        if (cur == Configuration.ORIENTATION_LANDSCAPE) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            Toast.makeText(this, "已切换竖屏显示", Toast.LENGTH_SHORT).show();
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            Toast.makeText(this, "已切换横屏显示", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    public void qlinkShowAdvancedMenu() {
+        showGameMenu(null);
+    }
+
+    public void qlinkDisconnect() {
+        finish();
     }
 
     public void toggleHUDCorner() {
